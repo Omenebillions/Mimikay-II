@@ -11,6 +11,7 @@ import { WhatsAppFloat } from './components/WhatsAppFloat';
 import { CampaignModal } from './components/CampaignModal';
 import { CandidateCarouselModal } from './components/CandidateCarouselModal';
 import { SoundCloudPlayer } from './components/SoundCloudPlayer';
+import { preloadImages } from './utils/imageOptimizer';
 
 // Pages
 import { HomePage } from './pages/HomePage';
@@ -38,13 +39,20 @@ export default function App() {
   // 5 APC Candidates swipable modal state
   const [isCandidateModalOpen, setIsCandidateModalOpen] = useState(false);
 
+  // Eagerly preload all candidate and campaign popup images into browser cache immediately
+  useEffect(() => {
+    const candidateUrls = candidates.map((c) => c.imageUrl).filter(Boolean);
+    const campaignUrls = campaigns.map((c) => c.imageUrl).filter(Boolean);
+    preloadImages([...candidateUrls, ...campaignUrls], 800);
+  }, [candidates, campaigns]);
+
   // Auto trigger the candidates modal EVERY TIME the home page is loaded
   useEffect(() => {
     const isHome = currentPath === '/' || currentPath === '';
     if (isHome) {
       const timer = setTimeout(() => {
         setIsCandidateModalOpen(true);
-      }, 600);
+      }, 350);
       return () => clearTimeout(timer);
     } else {
       setIsCandidateModalOpen(false);

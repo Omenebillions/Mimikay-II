@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { X, ExternalLink, Calendar, ArrowRight } from 'lucide-react';
 import { CampaignPopup } from '../types';
 import { store } from '../services/store';
+import { optimizeImageUrl } from '../utils/imageOptimizer';
 
 interface Props {
   isHomepage: boolean;
@@ -104,8 +105,11 @@ export const CampaignModal: React.FC<Props> = ({
         {campaign.imageUrl && (
           <div className="relative h-48 sm:h-56 w-full bg-emerald-950 overflow-hidden">
             <img
-              src={campaign.imageUrl}
+              src={optimizeImageUrl(campaign.imageUrl, 800)}
               alt={campaign.headline}
+              loading="eager"
+              fetchPriority="high"
+              decoding="async"
               className="w-full h-full object-cover"
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent" />

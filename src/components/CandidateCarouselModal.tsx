@@ -11,6 +11,12 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { APCCandidate } from '../types';
 import { APC_LOGO_DATA_URL } from '../data/apcLogo';
+import {
+  optimizeImageUrl,
+  preloadImage,
+  preloadImages,
+  isImageCached,
+} from '../utils/imageOptimizer';
 
 interface Props {
   candidates: APCCandidate[];
@@ -30,10 +36,32 @@ export const CandidateCarouselModal: React.FC<Props> = ({
   const [isPaused, setIsPaused] = useState(false);
   const [dragStartX, setDragStartX] = useState<number | null>(null);
   const [dragCurrentX, setDragCurrentX] = useState<number | null>(null);
+  const [loadedUrls, setLoadedUrls] = useState<Set<string>>(() => new Set());
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Auto change duration (3.5 seconds)
   const AUTO_PLAY_INTERVAL = 3500;
+
+  // Immediately preload all candidate images for near-instant rendering
+  useEffect(() => {
+    if (candidates.length > 0) {
+      const urls = candidates.map((c) => c.imageUrl).filter(Boolean);
+      preloadImages(urls, 800);
+    }
+  }, [candidates]);
+
+  // Eagerly preload adjacent slides (next and previous) on every slide change
+  useEffect(() => {
+    if (candidates.length <= 1) return;
+    const nextIdx = (currentIndex + 1) % candidates.length;
+    const prevIdx = (currentIndex - 1 + candidates.length) % candidates.length;
+    if (candidates[nextIdx]?.imageUrl) {
+      preloadImage(candidates[nextIdx].imageUrl, 800);
+    }
+    if (candidates[prevIdx]?.imageUrl) {
+      preloadImage(candidates[prevIdx].imageUrl, 800);
+    }
+  }, [currentIndex, candidates]);
 
   // Reset index when opened
   useEffect(() => {
@@ -74,6 +102,8 @@ export const CandidateCarouselModal: React.FC<Props> = ({
   if (!isOpen || candidates.length === 0) return null;
 
   const current = candidates[currentIndex] || candidates[0];
+  const currentImageUrl = optimizeImageUrl(current?.imageUrl, 800);
+  const isImageReady = loadedUrls.has(currentImageUrl) || isImageCached(current?.imageUrl, 800);
 
   const handleNext = () => {
     setDirection(1);
@@ -219,22 +249,20 @@ export const CandidateCarouselModal: React.FC<Props> = ({
                 <span className="text-[11px] font-bold tracking-wider text-white uppercase">VOTE</span>
               </div>
 
-              {/* Slide Counter & Autoplay status */}
+              {/* Autoplay Pause/Play Control */}
               {candidates.length > 1 && (
                 <button
                   type="button"
                   onClick={() => setIsPaused((p) => !p)}
-                  className="bg-black/70 backdrop-blur-xl text-white/90 text-xs font-semibold px-2.5 py-1 rounded-full border border-white/20 flex items-center gap-1.5 hover:bg-black/90 transition-colors"
+                  className="w-9 h-9 rounded-full bg-black/70 backdrop-blur-xl text-white/90 border border-white/20 flex items-center justify-center hover:bg-black/95 hover:scale-105 active:scale-95 transition-all shadow-md focus:outline-none"
                   title={isPaused ? 'Resume auto-slideshow' : 'Pause auto-slideshow'}
+                  aria-label={isPaused ? 'Resume auto-slideshow' : 'Pause auto-slideshow'}
                 >
                   {isPaused ? (
-                    <Play className="w-3 h-3 text-amber-300 fill-amber-300" />
+                    <Play className="w-4 h-4 text-amber-300 fill-amber-300 ml-0.5" />
                   ) : (
-                    <Pause className="w-3 h-3 text-emerald-400 fill-emerald-400" />
+                    <Pause className="w-4 h-4 text-emerald-400 fill-emerald-400" />
                   )}
-                  <span>
-                    {currentIndex + 1} / {candidates.length}
-                  </span>
                 </button>
               )}
             </div>
@@ -273,18 +301,47 @@ export const CandidateCarouselModal: React.FC<Props> = ({
             )}
 
             {/* AnimatePresence for smooth sliding and fading of pop-up images */}
-            <div className="relative w-full overflow-hidden flex items-center justify-center min-h-[320px] sm:min-h-[420px]">
+            <div className="relative w-full overflow-hidden flex items-center justify-center min-h-[320px] sm:min-h-[420px] bg-black/40">
+              {/* Instant graceful skeleton while network fetches */}
+              {!isImageReady && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-br from-neutral-900 via-black to-neutral-900 z-10">
+                  <div className="relative flex items-center justify-center">
+                    <div className="w-10 h-10 rounded-full border-2 border-emerald-500/20 border-t-emerald-400 animate-spin" />
+                    <img
+                      src={APC_LOGO_DATA_URL}
+                      alt="APC"
+                      className="w-5 h-5 object-contain absolute opacity-70"
+                    />
+                  </div>
+                  <span className="text-white/60 text-xs mt-2.5 font-medium tracking-wide">
+                    Loading...
+                  </span>
+                </div>
+              )}
+
               <AnimatePresence initial={false} custom={direction} mode="wait">
                 <motion.img
-                  key={current.id || current.imageUrl}
+                  key={current.id || currentImageUrl}
                   custom={direction}
                   variants={slideVariants}
                   initial="enter"
                   animate="center"
                   exit="exit"
-                  src={current.imageUrl}
+                  src={currentImageUrl}
                   alt={current.name || 'Campaign Pop-up Image'}
-                  className="w-full h-auto max-h-[78vh] object-contain block mx-auto transition-transform duration-200"
+                  loading="eager"
+                  fetchPriority="high"
+                  decoding="async"
+                  onLoad={() => {
+                    setLoadedUrls((prev) => {
+                      const next = new Set(prev);
+                      next.add(currentImageUrl);
+                      return next;
+                    });
+                  }}
+                  className={`w-full h-auto max-h-[78vh] object-contain block mx-auto transition-opacity duration-200 ${
+                    isImageReady ? 'opacity-100' : 'opacity-0'
+                  }`}
                   draggable={false}
                 />
               </AnimatePresence>
@@ -355,6 +412,19 @@ export const CandidateCarouselModal: React.FC<Props> = ({
               ))}
             </div>
           )}
+
+          {/* Background preload strip to keep all pop-up slides hot in browser cache */}
+          <div className="hidden" aria-hidden="true">
+            {candidates.map((cand) => (
+              <img
+                key={`preload-${cand.id || cand.imageUrl}`}
+                src={optimizeImageUrl(cand.imageUrl, 800)}
+                loading="eager"
+                decoding="async"
+                alt=""
+              />
+            ))}
+          </div>
         </motion.div>
       </motion.div>
     </AnimatePresence>
