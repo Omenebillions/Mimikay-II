@@ -63,7 +63,7 @@ export async function signInWithGoogle(): Promise<{ user: User | null; error: st
       const hostname = typeof window !== 'undefined' ? window.location.hostname : 'mpm-website.mimikay.workers.dev';
       return {
         user: null,
-        error: `Firebase Domain Error: '${hostname}' is not yet added to Firebase Console -> Authentication -> Settings -> Authorized Domains. Use the Admin Passphrase 'mpm2026' or 1-Click Auth below to sign in immediately!`,
+        error: `Firebase Domain Error: '${hostname}' is not yet added to Firebase Console -> Authentication -> Settings -> Authorized Domains. Please sign in with your admin password below.`,
         isDomainError: true,
       };
     }

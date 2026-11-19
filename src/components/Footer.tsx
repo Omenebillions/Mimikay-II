@@ -85,14 +85,6 @@ export const Footer: React.FC<Props> = ({ settings, onNavigate }) => {
                 </button>
               </li>
               <li>
-                <button
-                  onClick={() => onNavigate('/admin')}
-                  className="text-amber-300 hover:text-white font-semibold transition-colors text-left flex items-center gap-1.5"
-                >
-                  <span>Admin Portal (Firebase Auth)</span>
-                </button>
-              </li>
-              <li>
                 <a
                   href={settings.blogUrl}
                   target="_blank"
@@ -168,13 +160,6 @@ export const Footer: React.FC<Props> = ({ settings, onNavigate }) => {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-white/75">
           <p>© 2026 Mimikay Political Movement. All rights reserved.</p>
           <div className="flex flex-wrap items-center gap-3">
-            <button
-              onClick={() => onNavigate('/admin')}
-              className="text-white/80 hover:text-white underline hover:no-underline font-semibold"
-            >
-              Admin Portal
-            </button>
-            <span aria-hidden="true">·</span>
             <span>Crafted with commitment</span>
             <span aria-hidden="true">·</span>
             <a

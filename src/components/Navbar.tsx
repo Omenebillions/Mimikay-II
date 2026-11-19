@@ -118,15 +118,6 @@ export const Navbar: React.FC<Props> = ({ currentPath, onNavigate, settings }) =
               Join Us
             </a>
 
-            <a
-              href={settings.whatsappGroupUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="px-2.5 py-1.5 text-xs font-semibold text-white bg-[#008037] rounded-md"
-            >
-              Join Us
-            </a>
-
             <button
               type="button"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
