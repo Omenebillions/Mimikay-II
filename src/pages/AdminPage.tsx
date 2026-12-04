@@ -5,6 +5,7 @@ import {
   CampaignPopup,
   APCCandidate,
   SoundCloudTrack,
+  CampaignMember,
 } from '../types';
 import { store } from '../services/store';
 import { APC_LOGO_DATA_URL } from '../data/apcLogo';
@@ -15,7 +16,17 @@ import {
   logoutAdmin,
   isAuthorizedAdmin,
   PRIMARY_ADMIN_EMAIL,
+  signInForGoogleSheets,
+  getSheetsAccessToken,
+  initGoogleSheetsAuth,
 } from '../services/firebase';
+import {
+  CAMPAIGN_SPREADSHEET_URL,
+  fetchSpreadsheetMetadata,
+  syncMembersToSheet,
+  SheetMetadata,
+} from '../services/googleSheets';
+import { GoogleSignInButton } from '../components/GoogleSignInButton';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Lock,
@@ -52,6 +63,8 @@ import {
   Disc3,
   Radio,
   ListMusic,
+  FileSpreadsheet,
+  Download,
 } from 'lucide-react';
 import { CandidateCarouselModal } from '../components/CandidateCarouselModal';
 import { MPM_MEDIA_LIBRARY } from '../data/mediaLibrary';
@@ -82,8 +95,22 @@ export const AdminPage: React.FC<Props> = ({
   const [authError, setAuthError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Tabs: 'events' | 'candidates' | 'music' | 'settings' | 'campaigns' | 'cloudflare'
-  const [activeTab, setActiveTab] = useState<'events' | 'candidates' | 'music' | 'settings' | 'campaigns' | 'cloudflare'>('candidates');
+  // Tabs: 'events' | 'candidates' | 'members' | 'music' | 'settings' | 'campaigns' | 'cloudflare'
+  const [activeTab, setActiveTab] = useState<'events' | 'candidates' | 'members' | 'music' | 'settings' | 'campaigns' | 'cloudflare'>('candidates');
+
+  // Campaign Members (/joinus) & Google Sheets Sync state
+  const [campaignMembers, setCampaignMembers] = useState<CampaignMember[]>(() => store.getCampaignMembersSync());
+  const [sheetsToken, setSheetsToken] = useState<string | null>(() => getSheetsAccessToken());
+  const [sheetMeta, setSheetMeta] = useState<SheetMetadata | null>(null);
+  const [selectedSheetTab, setSelectedSheetTab] = useState<string>('');
+  const [isSyncingSheets, setIsSyncingSheets] = useState(false);
+  const [sheetsError, setSheetsError] = useState('');
+  const [pendingConfirmAction, setPendingConfirmAction] = useState<{
+    type: 'sync-sheets' | 'delete-member';
+    title: string;
+    description: string;
+    memberId?: string;
+  } | null>(null);
 
   // SoundCloud Songs & Audio state
   const [soundCloudTracks, setSoundCloudTracks] = useState<SoundCloudTrack[]>(() => store.getSoundCloudTracks());
@@ -114,7 +141,7 @@ export const AdminPage: React.FC<Props> = ({
     setTimeout(() => setBannerMessage(null), 4000);
   };
 
-  // Listen to Firebase Auth state
+  // Listen to Firebase Auth state & campaign members updates
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setCurrentUser(user);
@@ -129,16 +156,113 @@ export const AdminPage: React.FC<Props> = ({
       }
     });
 
+    const unsubSheets = initGoogleSheetsAuth(
+      (_u, token) => setSheetsToken(token),
+      () => setSheetsToken(null)
+    );
+
     const handleCandidatesUpdated = () => {
       setCandidates(store.getCandidates(false));
     };
+    const handleMembersUpdated = () => {
+      setCampaignMembers(store.getCampaignMembersSync());
+    };
     window.addEventListener('mpm-candidates-updated', handleCandidatesUpdated);
+    window.addEventListener('mpm-members-updated', handleMembersUpdated);
 
     return () => {
       unsubscribe();
+      unsubSheets();
       window.removeEventListener('mpm-candidates-updated', handleCandidatesUpdated);
+      window.removeEventListener('mpm-members-updated', handleMembersUpdated);
     };
   }, []);
+
+  useEffect(() => {
+    if (isAuthenticated && activeTab === 'members') {
+      store.fetchAllCampaignMembers().then(setCampaignMembers);
+    }
+  }, [isAuthenticated, activeTab]);
+
+  const handleConnectSheets = async () => {
+    setSheetsError('');
+    setIsSyncingSheets(true);
+    try {
+      const { accessToken, error } = await signInForGoogleSheets();
+      if (error || !accessToken) {
+        setSheetsError(error || 'Google sign-in did not grant spreadsheet access.');
+        return;
+      }
+      setSheetsToken(accessToken);
+      const meta = await fetchSpreadsheetMetadata(accessToken);
+      setSheetMeta(meta);
+      if (meta.sheets.length > 0) {
+        setSelectedSheetTab(meta.sheets[0].title);
+      }
+      showBanner(`Connected to Google Sheet: ${meta.spreadsheetTitle}`);
+    } catch (err: any) {
+      setSheetsError(err?.message || 'Failed to connect Google Sheet.');
+    } finally {
+      setIsSyncingSheets(false);
+    }
+  };
+
+  const executeConfirmedAction = async () => {
+    if (!pendingConfirmAction) return;
+    const action = pendingConfirmAction;
+    setPendingConfirmAction(null);
+
+    if (action.type === 'sync-sheets') {
+      if (!sheetsToken) {
+        setSheetsError('Please Sign in with Google first.');
+        return;
+      }
+      setIsSyncingSheets(true);
+      setSheetsError('');
+      try {
+        const unsynced = campaignMembers.filter((m) => !m.sheetSynced);
+        const targets = unsynced.length > 0 ? unsynced : campaignMembers;
+        const result = await syncMembersToSheet(sheetsToken, targets, selectedSheetTab || undefined);
+        await store.markMembersSyncedToSheet(result.syncedIds);
+        setCampaignMembers(store.getCampaignMembersSync());
+        showBanner(`Synced ${result.syncedIds.length} registration(s) to tab "${result.sheetTitle}".`);
+      } catch (err: any) {
+        setSheetsError(err?.message || 'Google Sheet sync failed.');
+      } finally {
+        setIsSyncingSheets(false);
+      }
+    } else if (action.type === 'delete-member' && action.memberId) {
+      await store.deleteCampaignMember(action.memberId);
+      setCampaignMembers(store.getCampaignMembersSync());
+      showBanner('Campaign member record removed.');
+    }
+  };
+
+  const handleDownloadMembersCsv = () => {
+    const headers = [
+      'Member ID', 'Submitted At', 'Verified', 'First Name', 'Middle Name', 'Last Name',
+      'Email', 'Phone', 'Date of Birth', 'Gender', 'Country', 'Voting State', 'Voting LGA',
+      'Ward', 'Polling Unit', 'Voters Card', 'Why Joining', 'Referral Code', 'Referred By',
+    ];
+    const rows = campaignMembers.map((m) => [
+      m.id, m.createdAt, m.verified ? 'Verified' : 'Pending OTP',
+      m.firstName, m.middleName || '', m.lastName, m.email || '', m.phone,
+      m.dateOfBirth, m.gender,
+      m.countryOfResidence === 'Other' && m.otherCountry ? `Other (${m.otherCountry})` : m.countryOfResidence,
+      m.votingState, m.votingLga, m.ward || '', m.pollingUnit || '', m.hasVotersCard || '',
+      (m.whyJoining || []).join('; '), m.referralCode, m.referredBy || '',
+    ]);
+    const csv = [headers, ...rows]
+      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+      .join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mpm-joinus-registrations-${new Date().toISOString().split('T')[0]}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   // --- Auth Handlers ---
   const handleGoogleSignIn = async () => {
@@ -686,6 +810,18 @@ export const AdminPage: React.FC<Props> = ({
           >
             <Bell className="w-4 h-4 inline mr-1.5" />
             General Pop-ups ({campaigns.length})
+          </button>
+
+          <button
+            onClick={() => setActiveTab('members')}
+            className={`py-3 px-4 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activeTab === 'members'
+                ? 'border-[#008037] text-[#008037]'
+                : 'border-transparent text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <FileSpreadsheet className="w-4 h-4 inline mr-1.5" />
+            Join Us &amp; Google Sheet ({campaignMembers.length})
           </button>
 
           <button
@@ -2004,7 +2140,226 @@ export const AdminPage: React.FC<Props> = ({
             </div>
           </div>
         )}
+        {/* ================= TAB: JOIN US REGISTRATIONS & GOOGLE SHEETS SYNC ================= */}
+        {activeTab === 'members' && (
+          <div className="space-y-6">
+            <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs space-y-5">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-gray-100 pb-5">
+                <div>
+                  <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+                    <FileSpreadsheet className="w-5 h-5 text-[#008037]" />
+                    <span>/joinus Campaign Registrations &amp; Google Sheet Sync</span>
+                  </h2>
+                  <p className="text-xs text-gray-600 mt-1">
+                    Sync supporter registrations directly to your Google Spreadsheet with permission.
+                  </p>
+                  <a
+                    href={CAMPAIGN_SPREADSHEET_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#008037] hover:underline mt-1"
+                  >
+                    <span>Open Target Google Sheet</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  {!sheetsToken ? (
+                    <GoogleSignInButton
+                      onClick={handleConnectSheets}
+                      disabled={isSyncingSheets}
+                      label={isSyncingSheets ? 'Connecting...' : 'Sign in with Google'}
+                    />
+                  ) : (
+                    <>
+                      {sheetMeta && sheetMeta.sheets.length > 0 && (
+                        <select
+                          value={selectedSheetTab}
+                          onChange={(e) => setSelectedSheetTab(e.target.value)}
+                          className="px-3 py-2 text-xs font-semibold bg-gray-50 border border-gray-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                        >
+                          {sheetMeta.sheets.map((s) => (
+                            <option key={s.sheetId} value={s.title}>
+                              Tab: {s.title}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isSyncingSheets || campaignMembers.length === 0}
+                        onClick={() => {
+                          const unsyncedCount = campaignMembers.filter((m) => !m.sheetSynced).length;
+                          const countToSync = unsyncedCount > 0 ? unsyncedCount : campaignMembers.length;
+                          setPendingConfirmAction({
+                            type: 'sync-sheets',
+                            title: 'Confirm Google Sheet Update',
+                            description: `Append ${countToSync} supporter registration(s) to tab "${selectedSheetTab || 'default'}" in your Google Spreadsheet? Existing Member IDs will be skipped automatically.`,
+                          });
+                        }}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#008037] hover:bg-[#0a5d2c] text-white text-xs font-bold rounded-xl shadow-xs disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSheets ? 'animate-spin' : ''}`} />
+                        <span>
+                          {isSyncingSheets
+                            ? 'Syncing...'
+                            : `Sync to Google Sheet (${campaignMembers.filter((m) => !m.sheetSynced).length} Pending)`}
+                        </span>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadMembersCsv}
+                    disabled={campaignMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              {sheetsError && (
+                <div className="p-3.5 bg-red-50 border border-red-200 rounded-xl text-xs text-red-800">
+                  {sheetsError}
+                </div>
+              )}
+
+              {/* Summary KPIs */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Total Registrations</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {campaignMembers.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">OTP Verified</span>
+                  <div className="text-2xl font-bold text-[#008037] tabular-nums mt-1">
+                    {campaignMembers.filter((m) => m.verified).length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Pending Google Sheet Sync</span>
+                  <div className="text-2xl font-bold text-amber-700 tabular-nums mt-1">
+                    {campaignMembers.filter((m) => !m.sheetSynced).length}
+                  </div>
+                </div>
+              </div>
+
+              {/* Members Table */}
+              {campaignMembers.length === 0 ? (
+                <div className="p-10 text-center bg-gray-50 rounded-xl border border-gray-100 text-sm text-gray-500">
+                  No supporter registrations yet. Share <span className="font-mono font-semibold">/joinus</span> to collect registrations.
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-gray-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 border-b border-gray-200 text-gray-600 uppercase tracking-wider">
+                      <tr>
+                        <th className="py-3 px-4 font-semibold">Supporter</th>
+                        <th className="py-3 px-4 font-semibold">Phone / Email</th>
+                        <th className="py-3 px-4 font-semibold">Voting Location</th>
+                        <th className="py-3 px-4 font-semibold">Purpose</th>
+                        <th className="py-3 px-4 font-semibold">Status</th>
+                        <th className="py-3 px-4 font-semibold">Sheet</th>
+                        <th className="py-3 px-4 font-semibold text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {campaignMembers.map((m) => (
+                        <tr key={m.id} className="hover:bg-gray-50/70">
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-gray-900">
+                              {m.firstName} {m.middleName ? `${m.middleName} ` : ''}{m.lastName}
+                            </div>
+                            <div className="text-[11px] font-mono text-gray-500">{m.referralCode}</div>
+                          </td>
+                          <td className="py-3 px-4 tabular-nums">
+                            <div className="text-gray-900">{m.phone}</div>
+                            {m.email && <div className="text-gray-500">{m.email}</div>}
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="text-gray-900">{m.votingState} · {m.votingLga}</div>
+                            {m.ward && <div className="text-gray-500">{m.ward}</div>}
+                          </td>
+                          <td className="py-3 px-4 text-gray-700">
+                            {(m.whyJoining || []).join(', ')}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className={`font-semibold ${m.verified ? 'text-[#008037]' : 'text-amber-700'}`}>
+                              {m.verified ? 'Verified' : 'Pending OTP'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className={`font-semibold ${m.sheetSynced ? 'text-[#008037]' : 'text-gray-500'}`}>
+                              {m.sheetSynced ? 'Synced' : 'Pending'}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirmAction({
+                                  type: 'delete-member',
+                                  memberId: m.id,
+                                  title: 'Delete Supporter Record?',
+                                  description: `Remove ${m.firstName} ${m.lastName} (${m.phone}) from the campaign registry? This action cannot be undone.`,
+                                })
+                              }
+                              className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
+                              title="Delete registration"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* Explicit Confirmation Modal for Spreadsheet Mutations & Deletions */}
+      {pendingConfirmAction && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-gray-200 space-y-4">
+            <h3 className="text-lg font-bold text-gray-900">{pendingConfirmAction.title}</h3>
+            <p className="text-sm text-gray-600 leading-relaxed">{pendingConfirmAction.description}</p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setPendingConfirmAction(null)}
+                className="px-4 py-2 text-sm font-semibold text-gray-700 bg-gray-100 hover:bg-gray-200 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={executeConfirmedAction}
+                className={`px-4 py-2 text-sm font-bold text-white rounded-xl ${
+                  pendingConfirmAction.type === 'delete-member'
+                    ? 'bg-red-600 hover:bg-red-700'
+                    : 'bg-[#008037] hover:bg-[#0a5d2c]'
+                }`}
+              >
+                Confirm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Pop-up Live Preview Modal */}
       {showCandidatePreview && (

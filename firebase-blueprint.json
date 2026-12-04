@@ -69,6 +69,36 @@
         "updatedAt": { "type": "string" }
       },
       "required": ["email", "role"]
+    },
+    "CampaignMember": {
+      "title": "CampaignMember",
+      "description": "Supporter registration submitted via /joinus for Sheriff Oborevwori (Hon.) & MPM",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "firstName": { "type": "string", "maxLength": 100 },
+        "middleName": { "type": "string", "maxLength": 100 },
+        "lastName": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "dateOfBirth": { "type": "string", "maxLength": 32 },
+        "gender": { "type": "string", "maxLength": 32 },
+        "countryOfResidence": { "type": "string", "enum": ["Nigeria", "Other"] },
+        "otherCountry": { "type": "string", "maxLength": 100 },
+        "votingState": { "type": "string", "maxLength": 64 },
+        "votingLga": { "type": "string", "maxLength": 100 },
+        "ward": { "type": "string", "maxLength": 100 },
+        "pollingUnit": { "type": "string", "maxLength": 200 },
+        "hasVotersCard": { "type": "string", "maxLength": 64 },
+        "whyJoining": { "type": "array" },
+        "acceptedTerms": { "type": "boolean" },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "referredBy": { "type": "string", "maxLength": 32 },
+        "verified": { "type": "boolean" },
+        "sheetSynced": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "firstName", "lastName", "phone", "dateOfBirth", "gender", "countryOfResidence", "votingState", "votingLga", "acceptedTerms", "referralCode"]
     }
   },
   "firestore": {
@@ -87,6 +117,10 @@
     "/admins/{adminId}": {
       "schema": "AdminUser",
       "description": "Authorized administrator user mapping"
+    },
+    "/campaignMembers/{memberId}": {
+      "schema": "CampaignMember",
+      "description": "Registered supporters and referral network members from /joinus"
     }
   }
 }

@@ -21,6 +21,23 @@ import { EventsPage } from './pages/EventsPage';
 import { EventDetailPage } from './pages/EventDetailPage';
 import { ContactPage } from './pages/ContactPage';
 import { AdminPage } from './pages/AdminPage';
+import { JoinUsPage } from './pages/JoinUsPage';
+
+const isHomepagePath = (path: string): boolean => {
+  const clean = (path || '/').split('?')[0].split('#')[0].replace(/\/+$/, '') || '/';
+  if (clean === '/' || clean === '/index.html') return true;
+  const isKnownSubpage =
+    clean === '/admin' ||
+    clean.startsWith('/admin/') ||
+    clean === '/events' ||
+    clean.startsWith('/events/') ||
+    clean === '/about' ||
+    clean === '/mission' ||
+    clean === '/contact' ||
+    clean === '/joinus' ||
+    clean === '/join';
+  return !isKnownSubpage;
+};
 
 export default function App() {
   const [currentPath, setCurrentPath] = useState<string>(() => {
@@ -36,7 +53,7 @@ export default function App() {
   const [candidates, setCandidates] = useState<APCCandidate[]>(() => store.getCandidates(true));
   const [pillars] = useState<CorePillar[]>(() => store.getPillars());
 
-  // 5 APC Candidates swipable modal state
+  // APC Candidates swipable modal state
   const [isCandidateModalOpen, setIsCandidateModalOpen] = useState(false);
 
   // Eagerly preload all candidate and campaign popup images into browser cache immediately
@@ -48,11 +65,10 @@ export default function App() {
 
   // Auto trigger the candidates modal EVERY TIME the home page is loaded
   useEffect(() => {
-    const isHome = currentPath === '/' || currentPath === '';
-    if (isHome) {
+    if (isHomepagePath(currentPath)) {
       const timer = setTimeout(() => {
         setIsCandidateModalOpen(true);
-      }, 350);
+      }, 300);
       return () => clearTimeout(timer);
     } else {
       setIsCandidateModalOpen(false);
@@ -172,6 +188,16 @@ export default function App() {
       );
     }
 
+    // 7. Join Us Campaign Registration: /joinus
+    if (currentPath === '/joinus' || currentPath === '/join' || currentPath.startsWith('/joinus?')) {
+      return (
+        <JoinUsPage
+          settings={settings}
+          onNavigate={navigateTo}
+        />
+      );
+    }
+
     // Default: Home Page: /
     return (
       <HomePage
@@ -185,7 +211,7 @@ export default function App() {
   };
 
   const isPublicPage = !currentPath.startsWith('/admin');
-  const isHomepage = currentPath === '/' || currentPath === '';
+  const isHomepage = isHomepagePath(currentPath);
 
   return (
     <div className="min-h-screen flex flex-col font-sans bg-[#f9fafb] text-[#1f2937]">
@@ -239,8 +265,8 @@ export default function App() {
         />
       )}
 
-      {/* Swipable 5 APC Candidates Landing Page Pop-Up Carousel */}
-      {isPublicPage && isHomepage && (
+      {/* Swipable APC Candidates Landing Page Pop-Up Carousel */}
+      {isPublicPage && (
         <CandidateCarouselModal
           candidates={candidates}
           isOpen={isCandidateModalOpen}

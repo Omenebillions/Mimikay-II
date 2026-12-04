@@ -94,3 +94,42 @@ export interface APCCandidate {
   enabled: boolean;
 }
 
+export type JoinReason = 'Vote' | 'Volunteer' | 'Support';
+
+export interface CampaignMember {
+  id: string;
+  firstName: string;
+  middleName?: string;
+  lastName: string;
+  email?: string;
+  phone: string;
+  dateOfBirth: string;
+  gender: string;
+  countryOfResidence: 'Nigeria' | 'Other';
+  otherCountry?: string;
+  votingState: string;
+  votingLga: string;
+  ward?: string;
+  pollingUnit?: string;
+  hasVotersCard?: string;
+  whyJoining: JoinReason[];
+  acceptedTerms: boolean;
+  referralCode: string;
+  referredBy?: string;
+  verified: boolean;
+  otpCode?: string;
+  sheetSynced: boolean;
+  sheetSyncedAt?: string;
+  createdAt: string;
+}
+
+export interface NetworkMemberSummary {
+  id: string;
+  initials: string;
+  displayName: string;
+  votingLga: string;
+  ward?: string;
+  whyJoining: JoinReason[];
+  verified: boolean;
+  createdAt: string;
+}

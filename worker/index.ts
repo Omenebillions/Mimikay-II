@@ -18,6 +18,7 @@ export interface Env {
   ASSETS?: Fetcher;
   ADMIN_PASSPHRASE?: string;
   ENVIRONMENT?: string;
+  GOOGLE_SHEETS_WEBHOOK_URL?: string;
 }
 
 // Fallback seed constants so worker never crashes with 500
@@ -277,6 +278,36 @@ async function ensureDatabaseSchema(db: D1Database): Promise<void> {
         cta_url TEXT DEFAULT '',
         order_index INTEGER DEFAULT 1,
         enabled INTEGER DEFAULT 1,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      )
+    `).run().catch(() => null);
+
+    // 5. Campaign Members Table (/joinus registrations & referral network)
+    await db.prepare(`
+      CREATE TABLE IF NOT EXISTS campaign_members (
+        id TEXT PRIMARY KEY,
+        first_name TEXT NOT NULL,
+        middle_name TEXT DEFAULT '',
+        last_name TEXT NOT NULL,
+        email TEXT DEFAULT '',
+        phone TEXT NOT NULL,
+        date_of_birth TEXT NOT NULL,
+        gender TEXT NOT NULL,
+        country_of_residence TEXT NOT NULL DEFAULT 'Nigeria',
+        other_country TEXT DEFAULT '',
+        voting_state TEXT NOT NULL,
+        voting_lga TEXT NOT NULL,
+        ward TEXT DEFAULT '',
+        polling_unit TEXT DEFAULT '',
+        has_voters_card TEXT DEFAULT '',
+        why_joining TEXT NOT NULL,
+        accepted_terms INTEGER NOT NULL DEFAULT 1,
+        referral_code TEXT UNIQUE NOT NULL,
+        referred_by TEXT DEFAULT '',
+        verified INTEGER NOT NULL DEFAULT 0,
+        otp_code TEXT DEFAULT '',
+        sheet_synced INTEGER NOT NULL DEFAULT 0,
+        sheet_synced_at TEXT DEFAULT '',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       )
     `).run().catch(() => null);
@@ -717,6 +748,395 @@ export default {
         },
         400
       );
+    }
+
+    // 14. POST /api/joinus - Register new supporter & issue OTP
+    if (pathname === '/api/joinus' && request.method === 'POST') {
+      try {
+        const body = (await request.json()) as any;
+        const firstName = String(body.firstName || '').trim().slice(0, 100);
+        const middleName = String(body.middleName || '').trim().slice(0, 100);
+        const lastName = String(body.lastName || '').trim().slice(0, 100);
+        const email = String(body.email || '').trim().slice(0, 160);
+        const rawPhone = String(body.phone || '').trim().replace(/\s+/g, '');
+        const dateOfBirth = String(body.dateOfBirth || '').trim().slice(0, 32);
+        const gender = String(body.gender || '').trim().slice(0, 32);
+        const countryOfResidence = body.countryOfResidence === 'Other' ? 'Other' : 'Nigeria';
+        const otherCountry = String(body.otherCountry || '').trim().slice(0, 100);
+        const votingState = String(body.votingState || '').trim().slice(0, 64);
+        const votingLga = String(body.votingLga || '').trim().slice(0, 100);
+        const ward = String(body.ward || '').trim().slice(0, 100);
+        const pollingUnit = String(body.pollingUnit || '').trim().slice(0, 200);
+        const hasVotersCard = String(body.hasVotersCard || '').trim().slice(0, 64);
+        const whyJoiningArr: string[] = Array.isArray(body.whyJoining)
+          ? body.whyJoining.filter((r: any) => ['Vote', 'Volunteer', 'Support'].includes(String(r)))
+          : [];
+        const acceptedTerms = Boolean(body.acceptedTerms);
+        const referredBy = String(body.referredBy || '').trim().toUpperCase().slice(0, 32);
+
+        if (!firstName || !lastName || !rawPhone || !dateOfBirth || !gender || !votingState || !votingLga || !acceptedTerms) {
+          return jsonResponse({ error: 'Please complete all mandatory fields and accept the Terms and Conditions.' }, 400);
+        }
+        if (whyJoiningArr.length === 0) {
+          return jsonResponse({ error: 'Please select at least one reason for joining (Vote, Volunteer, or Support).' }, 400);
+        }
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return jsonResponse({ error: 'Please provide a valid email address.' }, 400);
+        }
+
+        const cleanedDigits = rawPhone.replace(/^\+?234/, '').replace(/^0+/, '').replace(/\D/g, '');
+        if (cleanedDigits.length < 7 || cleanedDigits.length > 15) {
+          return jsonResponse({ error: 'Please enter a valid phone number.' }, 400);
+        }
+        const phone = rawPhone.startsWith('+') ? rawPhone : `+234${cleanedDigits}`;
+
+        // Cryptographically secure 6-digit OTP & unique referral code
+        const randBytes = new Uint32Array(2);
+        crypto.getRandomValues(randBytes);
+        const otpCode = String(100000 + (randBytes[0] % 900000));
+        const referralCode = `MPM-${(randBytes[1] % 0xffffff).toString(36).toUpperCase().padStart(5, '0').slice(0, 6)}`;
+        const id = `mem-${Date.now()}-${(randBytes[0] % 9999).toString().padStart(4, '0')}`;
+        const createdAt = new Date().toISOString();
+
+        let sheetSynced = 0;
+        let sheetSyncedAt = '';
+
+        // Optional server-side Google Apps Script Webhook forwarder (validated host)
+        if (env.GOOGLE_SHEETS_WEBHOOK_URL) {
+          try {
+            const webhookUrl = new URL(env.GOOGLE_SHEETS_WEBHOOK_URL);
+            const allowedHosts = ['script.google.com', 'script.googleusercontent.com'];
+            if (
+              webhookUrl.protocol === 'https:' &&
+              allowedHosts.some((h) => webhookUrl.hostname === h || webhookUrl.hostname.endsWith(`.${h}`))
+            ) {
+              const hookRes = await fetch(webhookUrl.toString(), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  id,
+                  createdAt,
+                  verified: 'Pending OTP',
+                  firstName,
+                  middleName,
+                  lastName,
+                  email,
+                  phone,
+                  dateOfBirth,
+                  gender,
+                  countryOfResidence: countryOfResidence === 'Other' && otherCountry ? `Other (${otherCountry})` : countryOfResidence,
+                  votingState,
+                  votingLga,
+                  ward,
+                  pollingUnit,
+                  hasVotersCard,
+                  whyJoining: whyJoiningArr.join(', '),
+                  acceptedTerms: 'Yes',
+                  referralCode,
+                  referredBy,
+                }),
+              });
+              if (hookRes.ok) {
+                sheetSynced = 1;
+                sheetSyncedAt = createdAt;
+              }
+            }
+          } catch (hookErr) {
+            console.warn('Optional webhook forward failed:', hookErr);
+          }
+        }
+
+        if (env.DB) {
+          if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+          await env.DB.prepare(
+            `INSERT INTO campaign_members (
+              id, first_name, middle_name, last_name, email, phone, date_of_birth, gender,
+              country_of_residence, other_country, voting_state, voting_lga, ward, polling_unit,
+              has_voters_card, why_joining, accepted_terms, referral_code, referred_by,
+              verified, otp_code, sheet_synced, sheet_synced_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+            .bind(
+              id,
+              firstName,
+              middleName,
+              lastName,
+              email,
+              phone,
+              dateOfBirth,
+              gender,
+              countryOfResidence,
+              otherCountry,
+              votingState,
+              votingLga,
+              ward,
+              pollingUnit,
+              hasVotersCard,
+              JSON.stringify(whyJoiningArr),
+              1,
+              referralCode,
+              referredBy,
+              0,
+              otpCode,
+              sheetSynced,
+              sheetSyncedAt,
+              createdAt
+            )
+            .run();
+        }
+
+        return jsonResponse({
+          success: true,
+          member: {
+            id,
+            firstName,
+            middleName,
+            lastName,
+            email,
+            phone,
+            dateOfBirth,
+            gender,
+            countryOfResidence,
+            otherCountry,
+            votingState,
+            votingLga,
+            ward,
+            pollingUnit,
+            hasVotersCard,
+            whyJoining: whyJoiningArr,
+            acceptedTerms: true,
+            referralCode,
+            referredBy,
+            verified: false,
+            sheetSynced: Boolean(sheetSynced),
+            sheetSyncedAt,
+            createdAt,
+          },
+          otpPreview: otpCode,
+        });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message || 'Registration failed' }, 500);
+      }
+    }
+
+    // 15. POST /api/joinus/verify-otp
+    if (pathname === '/api/joinus/verify-otp' && request.method === 'POST') {
+      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      try {
+        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+        const body = (await request.json()) as any;
+        const memberId = String(body.memberId || '').trim();
+        const otpCode = String(body.otpCode || '').trim();
+        if (!memberId || !otpCode) {
+          return jsonResponse({ error: 'Member ID and OTP code are required.' }, 400);
+        }
+
+        const row = await env.DB.prepare('SELECT * FROM campaign_members WHERE id = ?')
+          .bind(memberId)
+          .first<any>();
+
+        if (!row) return jsonResponse({ error: 'Member record not found.' }, 404);
+        if (String(row.otp_code) !== otpCode) {
+          return jsonResponse({ error: 'Invalid OTP code. Please check the 6-digit code and try again.' }, 400);
+        }
+
+        await env.DB.prepare('UPDATE campaign_members SET verified = 1 WHERE id = ?')
+          .bind(memberId)
+          .run();
+
+        const { results: networkRows } = await env.DB.prepare(
+          'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
+        )
+          .bind(row.referral_code)
+          .all<any>();
+
+        return jsonResponse({
+          success: true,
+          member: {
+            id: row.id,
+            firstName: row.first_name,
+            middleName: row.middle_name || '',
+            lastName: row.last_name,
+            email: row.email || '',
+            phone: row.phone,
+            dateOfBirth: row.date_of_birth,
+            gender: row.gender,
+            countryOfResidence: row.country_of_residence,
+            otherCountry: row.other_country || '',
+            votingState: row.voting_state,
+            votingLga: row.voting_lga,
+            ward: row.ward || '',
+            pollingUnit: row.polling_unit || '',
+            hasVotersCard: row.has_voters_card || '',
+            whyJoining: JSON.parse(row.why_joining || '["Vote"]'),
+            acceptedTerms: Boolean(row.accepted_terms),
+            referralCode: row.referral_code,
+            referredBy: row.referred_by || '',
+            verified: true,
+            sheetSynced: Boolean(row.sheet_synced),
+            sheetSyncedAt: row.sheet_synced_at || '',
+            createdAt: row.created_at,
+          },
+          network: (networkRows || []).map((n: any) => ({
+            id: n.id,
+            initials: `${String(n.first_name || 'M')[0] || 'M'}${String(n.last_name || 'P')[0] || 'P'}`.toUpperCase(),
+            displayName: `${n.first_name} ${String(n.last_name || '').slice(0, 1)}.`,
+            votingLga: n.voting_lga,
+            ward: n.ward || '',
+            whyJoining: JSON.parse(n.why_joining || '["Support"]'),
+            verified: Boolean(n.verified),
+            createdAt: n.created_at,
+          })),
+        });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // 16. POST /api/joinus/resend-otp
+    if (pathname === '/api/joinus/resend-otp' && request.method === 'POST') {
+      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      try {
+        const body = (await request.json()) as any;
+        const memberId = String(body.memberId || '').trim();
+        if (!memberId) return jsonResponse({ error: 'Member ID is required.' }, 400);
+
+        const randBytes = new Uint32Array(1);
+        crypto.getRandomValues(randBytes);
+        const otpCode = String(100000 + (randBytes[0] % 900000));
+
+        await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
+          .bind(otpCode, memberId)
+          .run();
+
+        return jsonResponse({ success: true, otpPreview: otpCode });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // 17. POST /api/joinus/login (Find returning supporter by phone/email & request OTP)
+    if (pathname === '/api/joinus/login' && request.method === 'POST') {
+      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      try {
+        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+        const body = (await request.json()) as any;
+        const identifier = String(body.identifier || '').trim();
+        if (!identifier) return jsonResponse({ error: 'Please enter your registered phone number or email.' }, 400);
+
+        const cleanedDigits = identifier.replace(/^\+?234/, '').replace(/^0+/, '').replace(/\D/g, '');
+        const normalizedPhone = cleanedDigits ? `+234${cleanedDigits}` : '';
+
+        const row = await env.DB.prepare(
+          'SELECT * FROM campaign_members WHERE LOWER(email) = LOWER(?) OR phone = ? OR phone = ? ORDER BY created_at DESC LIMIT 1'
+        )
+          .bind(identifier, identifier, normalizedPhone)
+          .first<any>();
+
+        if (!row) {
+          return jsonResponse({ error: 'No registration found with that phone number or email.' }, 404);
+        }
+
+        const randBytes = new Uint32Array(1);
+        crypto.getRandomValues(randBytes);
+        const otpCode = String(100000 + (randBytes[0] % 900000));
+        await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
+          .bind(otpCode, row.id)
+          .run();
+
+        return jsonResponse({
+          success: true,
+          memberId: row.id,
+          firstName: row.first_name,
+          phoneMasked: `${String(row.phone).slice(0, 6)}****${String(row.phone).slice(-3)}`,
+          emailMasked: row.email ? `${String(row.email).slice(0, 3)}***@${String(row.email).split('@')[1] || ''}` : '',
+          otpPreview: otpCode,
+        });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // 18. GET /api/joinus/network?code=... (Anonymized public network breakdown for a member's referral link)
+    if (pathname === '/api/joinus/network' && request.method === 'GET') {
+      if (!env.DB) return jsonResponse({ network: [] }, 200);
+      try {
+        const code = url.searchParams.get('code') || '';
+        if (!code) return jsonResponse({ network: [] }, 200);
+        const { results } = await env.DB.prepare(
+          'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
+        )
+          .bind(code.trim().toUpperCase())
+          .all<any>();
+
+        return jsonResponse({
+          network: (results || []).map((n: any) => ({
+            id: n.id,
+            initials: `${String(n.first_name || 'M')[0] || 'M'}${String(n.last_name || 'P')[0] || 'P'}`.toUpperCase(),
+            displayName: `${n.first_name} ${String(n.last_name || '').slice(0, 1)}.`,
+            votingLga: n.voting_lga,
+            ward: n.ward || '',
+            whyJoining: JSON.parse(n.why_joining || '["Support"]'),
+            verified: Boolean(n.verified),
+            createdAt: n.created_at,
+          })),
+        });
+      } catch (err: any) {
+        return jsonResponse({ network: [] }, 200);
+      }
+    }
+
+    // 19. GET /api/joinus/members (Admin-authenticated listing for Google Sheets sync)
+    if (pathname === '/api/joinus/members' && request.method === 'GET') {
+      if (!isAuthorized(request, env)) {
+        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+      }
+      if (!env.DB) return jsonResponse([], 200);
+      try {
+        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+        const { results } = await env.DB.prepare(
+          'SELECT * FROM campaign_members ORDER BY created_at DESC'
+        ).all<any>();
+        return jsonResponse(results || [], 200);
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // 20. POST /api/joinus/mark-synced (Admin-authenticated Google Sheet sync marker)
+    if (pathname === '/api/joinus/mark-synced' && request.method === 'POST') {
+      if (!isAuthorized(request, env)) {
+        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+      }
+      if (!env.DB) return jsonResponse({ error: 'D1 database not bound' }, 503);
+      try {
+        const body = (await request.json()) as any;
+        const ids: string[] = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const syncedAt = new Date().toISOString();
+        for (const id of ids) {
+          await env.DB.prepare('UPDATE campaign_members SET sheet_synced = 1, sheet_synced_at = ? WHERE id = ?')
+            .bind(syncedAt, id)
+            .run();
+        }
+        return jsonResponse({ success: true, syncedCount: ids.length });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
+    }
+
+    // 21. DELETE /api/joinus/members/:id (Admin-authenticated)
+    if (pathname.startsWith('/api/joinus/members/') && request.method === 'DELETE') {
+      if (!isAuthorized(request, env)) {
+        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+      }
+      if (!env.DB) return jsonResponse({ error: 'D1 database not bound' }, 503);
+      const id = pathname.replace('/api/joinus/members/', '');
+      try {
+        await env.DB.prepare('DELETE FROM campaign_members WHERE id = ?').bind(id).run();
+        return jsonResponse({ success: true, deleted: id });
+      } catch (err: any) {
+        return jsonResponse({ error: err.message }, 500);
+      }
     }
 
     // Fallback to Static Frontend Assets (Single Page App)

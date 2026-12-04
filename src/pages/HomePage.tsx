@@ -350,7 +350,7 @@ export const HomePage: React.FC<Props> = ({
             {/* Video Column (YouTube 7sXgMgx5Wq4) */}
             <div className="lg:col-span-7 bg-black relative flex items-center justify-center min-h-[340px] sm:min-h-[420px]">
               <iframe
-                src={`https://www.youtube.com/embed/${featuredVideoEvent.youtubeId || '7sXgMgx5Wq4'}`}
+                src={`https://www.youtube.com/embed/${featuredVideoEvent?.youtubeId || '7sXgMgx5Wq4'}`}
                 title="Mimikay Political Movement Video Briefing"
                 className="w-full h-full min-h-[340px] sm:min-h-[420px] border-0"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
@@ -369,7 +369,7 @@ export const HomePage: React.FC<Props> = ({
                   <span>Ughelli, Delta State</span>
                 </div>
                 <h3 className="text-xl sm:text-2xl font-bold text-gray-900 leading-snug">
-                  {featuredVideoEvent.title}
+                  {featuredVideoEvent?.title || 'MPM Reaffirms Support for Tinubu, Governor Sheriff & Endorses Senator Ede Dafinone'}
                 </h3>
                 <p className="text-gray-600 text-sm sm:text-base leading-relaxed">
                   The <strong>Mimikay Political Movement</strong>, led by Hon. Oghenekaro Akpososo, has reaffirmed its strong support for <strong>President Bola Ahmed Tinubu</strong> and <strong>Governor Sheriff Oborevwori</strong>, while officially endorsing <strong>Senator Ede Dafinone</strong> for a second term in Delta Central.
@@ -389,7 +389,13 @@ export const HomePage: React.FC<Props> = ({
                 <motion.button
                   whileHover={{ scale: 1.02 }}
                   whileTap={{ scale: 0.98 }}
-                  onClick={() => onNavigate(`/events/${featuredVideoEvent.slug}`)}
+                  onClick={() =>
+                    onNavigate(
+                      featuredVideoEvent?.slug
+                        ? `/events/${featuredVideoEvent.slug}`
+                        : '/events'
+                    )
+                  }
                   className="inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-[#008037] hover:bg-[#0a5d2c] text-white font-bold text-sm rounded-xl shadow-md transition-colors cursor-pointer"
                 >
                   <span>Read Full Declaration</span>
@@ -556,6 +562,18 @@ export const HomePage: React.FC<Props> = ({
           </p>
 
           <div className="pt-3 flex flex-col sm:flex-row items-center justify-center gap-4">
+            <motion.button
+              type="button"
+              whileHover={{ y: -3, scale: 1.03 }}
+              whileTap={{ scale: 0.97 }}
+              onClick={() => onNavigate('/joinus')}
+              className="w-full sm:w-auto inline-flex items-center justify-center gap-2.5 px-8 py-4.5 bg-amber-400 hover:bg-amber-300 text-black font-extrabold text-base rounded-2xl shadow-2xl transition-all duration-200 cursor-pointer"
+            >
+              <Users className="w-5 h-5" />
+              <span>Join My Campaign</span>
+              <ArrowRight className="w-4 h-4" />
+            </motion.button>
+
             <motion.a
               whileHover={{ y: -3, scale: 1.03 }}
               whileTap={{ scale: 0.97 }}
