@@ -976,51 +976,6 @@ class StoreService {
     return this.getLocalMembers();
   }
 
-  public async fetchSupabaseMembers(): Promise<{
-    connected: boolean;
-    source: string;
-    message: string;
-    members: CampaignMember[];
-  }> {
-    try {
-      const res = await fetch('/api/admin/supabase-members', {
-        headers: this.getAuthHeaders(),
-      });
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        const serverMembers = Array.isArray(data.members) ? (data.members as CampaignMember[]) : [];
-        if (data.connected) {
-          this.saveLocalMembers(serverMembers);
-          return {
-            connected: true,
-            source: String(data.source || 'supabase'),
-            message: String(data.message || ''),
-            members: serverMembers,
-          };
-        }
-        // When Supabase isn't configured yet, merge server D1 rows with local preview submissions
-        const serverIds = new Set(serverMembers.map((m) => m.id));
-        const localOnly = this.getLocalMembers().filter((m) => !serverIds.has(m.id));
-        const combined = [...localOnly, ...serverMembers];
-        return {
-          connected: false,
-          source: String(data.source || 'unconfigured'),
-          message: String(data.message || 'Supabase is not configured yet.'),
-          members: combined,
-        };
-      }
-    } catch {
-      // Offline / network fallback
-    }
-    return {
-      connected: false,
-      source: 'local',
-      message: 'Showing local preview records. Configure Supabase server credentials to load live rows.',
-      members: this.getLocalMembers(),
-    };
-  }
-
   public async fetchAllCampaignMembers(): Promise<CampaignMember[]> {
     try {
       const res = await fetch('/api/joinus/members', {
