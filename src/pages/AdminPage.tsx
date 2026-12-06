@@ -65,6 +65,14 @@ import {
   ListMusic,
   FileSpreadsheet,
   Download,
+  Share2,
+  Copy,
+  Search,
+  Printer,
+  FileJson,
+  CheckCircle2,
+  AlertCircle,
+  MessageCircle,
 } from 'lucide-react';
 import { CandidateCarouselModal } from '../components/CandidateCarouselModal';
 import { MPM_MEDIA_LIBRARY } from '../data/mediaLibrary';
@@ -95,11 +103,24 @@ export const AdminPage: React.FC<Props> = ({
   const [authError, setAuthError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Tabs: 'events' | 'candidates' | 'members' | 'music' | 'settings' | 'campaigns' | 'cloudflare'
-  const [activeTab, setActiveTab] = useState<'events' | 'candidates' | 'members' | 'music' | 'settings' | 'campaigns' | 'cloudflare'>('candidates');
+  // Tabs: 'events' | 'candidates' | 'members' | 'supabase' | 'music' | 'settings' | 'campaigns' | 'cloudflare'
+  const [activeTab, setActiveTab] = useState<'events' | 'candidates' | 'members' | 'supabase' | 'music' | 'settings' | 'campaigns' | 'cloudflare'>(() => {
+    if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin/supabase')) {
+      return 'supabase';
+    }
+    return 'candidates';
+  });
 
-  // Campaign Members (/joinus) & Google Sheets Sync state
+  // Campaign Members (/joinus), Supabase Reader & Google Sheets Sync state
   const [campaignMembers, setCampaignMembers] = useState<CampaignMember[]>(() => store.getCampaignMembersSync());
+  const [supabaseConnected, setSupabaseConnected] = useState<boolean>(false);
+  const [supabaseSource, setSupabaseSource] = useState<string>('');
+  const [supabaseStatusMessage, setSupabaseStatusMessage] = useState<string>('');
+  const [isLoadingSupabase, setIsLoadingSupabase] = useState<boolean>(false);
+  const [supabaseSearch, setSupabaseSearch] = useState<string>('');
+  const [supabaseStateFilter, setSupabaseStateFilter] = useState<string>('ALL');
+  const [supabaseReasonFilter, setSupabaseReasonFilter] = useState<string>('ALL');
+  const [copiedShareSummary, setCopiedShareSummary] = useState<boolean>(false);
   const [sheetsToken, setSheetsToken] = useState<string | null>(() => getSheetsAccessToken());
   const [sheetMeta, setSheetMeta] = useState<SheetMetadata | null>(null);
   const [selectedSheetTab, setSelectedSheetTab] = useState<string>('');
@@ -178,9 +199,34 @@ export const AdminPage: React.FC<Props> = ({
     };
   }, []);
 
+  const loadSupabaseRecords = async (showToast = false) => {
+    setIsLoadingSupabase(true);
+    try {
+      const result = await store.fetchSupabaseMembers();
+      setSupabaseConnected(result.connected);
+      setSupabaseSource(result.source);
+      setSupabaseStatusMessage(result.message);
+      setCampaignMembers(result.members);
+      if (showToast) {
+        showBanner(
+          result.connected
+            ? `Refreshed ${result.members.length} submission(s) directly from Supabase.`
+            : 'Refreshed local/server campaign registration records.'
+        );
+      }
+    } finally {
+      setIsLoadingSupabase(false);
+    }
+  };
+
   useEffect(() => {
-    if (isAuthenticated && activeTab === 'members') {
+    if (!isAuthenticated) return;
+    if (activeTab === 'members') {
       store.fetchAllCampaignMembers().then(setCampaignMembers);
+    } else if (activeTab === 'supabase') {
+      loadSupabaseRecords(false);
+    } else {
+      loadSupabaseRecords(false);
     }
   }, [isAuthenticated, activeTab]);
 
@@ -238,30 +284,160 @@ export const AdminPage: React.FC<Props> = ({
     }
   };
 
-  const handleDownloadMembersCsv = () => {
+  const availableStates = Array.from(
+    new Set(campaignMembers.map((m) => m.votingState).filter(Boolean))
+  ).sort();
+
+  const filteredSupabaseMembers = campaignMembers.filter((m) => {
+    if (supabaseStateFilter !== 'ALL' && m.votingState !== supabaseStateFilter) return false;
+    if (
+      supabaseReasonFilter !== 'ALL' &&
+      !(m.whyJoining || []).includes(supabaseReasonFilter as any)
+    ) {
+      return false;
+    }
+    const q = supabaseSearch.trim().toLowerCase();
+    if (!q) return true;
+    const fullName = `${m.firstName} ${m.middleName || ''} ${m.lastName}`.toLowerCase();
+    return (
+      fullName.includes(q) ||
+      (m.phone || '').toLowerCase().includes(q) ||
+      (m.email || '').toLowerCase().includes(q) ||
+      (m.votingState || '').toLowerCase().includes(q) ||
+      (m.votingLga || '').toLowerCase().includes(q) ||
+      (m.ward || '').toLowerCase().includes(q) ||
+      (m.pollingUnit || '').toLowerCase().includes(q) ||
+      (m.referralCode || '').toLowerCase().includes(q)
+    );
+  });
+
+  const exportCsvRows = (targetMembers: CampaignMember[], filePrefix: string) => {
     const headers = [
-      'Member ID', 'Submitted At', 'Verified', 'First Name', 'Middle Name', 'Last Name',
-      'Email', 'Phone', 'Date of Birth', 'Gender', 'Country', 'Voting State', 'Voting LGA',
-      'Ward', 'Polling Unit', 'Voters Card', 'Why Joining', 'Referral Code', 'Referred By',
+      'Member ID',
+      'Submitted At',
+      'First Name',
+      'Middle Name',
+      'Last Name',
+      'Email',
+      'Phone',
+      'Date of Birth',
+      'Gender',
+      'Country',
+      'Voting State',
+      'Voting LGA',
+      'Ward',
+      'Polling Unit',
+      'Voters Card',
+      'Why Joining',
+      'Referral Code',
+      'Referred By',
     ];
-    const rows = campaignMembers.map((m) => [
-      m.id, m.createdAt, m.verified ? 'Verified' : 'Pending OTP',
-      m.firstName, m.middleName || '', m.lastName, m.email || '', m.phone,
-      m.dateOfBirth, m.gender,
-      m.countryOfResidence === 'Other' && m.otherCountry ? `Other (${m.otherCountry})` : m.countryOfResidence,
-      m.votingState, m.votingLga, m.ward || '', m.pollingUnit || '', m.hasVotersCard || '',
-      (m.whyJoining || []).join('; '), m.referralCode, m.referredBy || '',
+    const rows = targetMembers.map((m) => [
+      m.id,
+      m.createdAt,
+      m.firstName,
+      m.middleName || '',
+      m.lastName,
+      m.email || '',
+      m.phone,
+      m.dateOfBirth,
+      m.gender,
+      m.countryOfResidence === 'Other' && m.otherCountry
+        ? `Other (${m.otherCountry})`
+        : m.countryOfResidence,
+      m.votingState,
+      m.votingLga,
+      m.ward || '',
+      m.pollingUnit || '',
+      m.hasVotersCard || '',
+      (m.whyJoining || []).join('; '),
+      m.referralCode,
+      m.referredBy || '',
     ]);
-    const csv = [headers, ...rows]
-      .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
-      .join('\n');
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const csvContent =
+      '\uFEFF' +
+      [headers, ...rows]
+        .map((row) => row.map((cell) => `"${String(cell).replace(/"/g, '""')}"`).join(','))
+        .join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `mpm-joinus-registrations-${new Date().toISOString().split('T')[0]}.csv`;
+    a.download = `${filePrefix}-${new Date().toISOString().split('T')[0]}.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadMembersCsv = () => {
+    exportCsvRows(campaignMembers, 'mpm-joinus-registrations');
+  };
+
+  const handleExportSupabaseJson = () => {
+    const payload = JSON.stringify(filteredSupabaseMembers, null, 2);
+    const blob = new Blob([payload], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mpm-supabase-submissions-${new Date().toISOString().split('T')[0]}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showBanner(`Exported ${filteredSupabaseMembers.length} record(s) as JSON.`);
+  };
+
+  const buildSupabaseShareText = (compact = false): string => {
+    const rows = filteredSupabaseMembers;
+    const byState: Record<string, number> = {};
+    for (const r of rows) {
+      const st = r.votingState || 'Unspecified';
+      byState[st] = (byState[st] || 0) + 1;
+    }
+    const topStates = Object.entries(byState)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([st, cnt]) => `- ${st}: ${cnt}`)
+      .join('\n');
+
+    const limit = compact ? 10 : 25;
+    const entries = rows
+      .slice(0, limit)
+      .map(
+        (m, idx) =>
+          `${idx + 1}. ${m.firstName} ${m.lastName} (${m.phone}) — ${m.votingState}, ${m.votingLga}${m.ward ? ` (${m.ward})` : ''} [${(m.whyJoining || []).join(', ')}]`
+      )
+      .join('\n');
+
+    const moreLine =
+      rows.length > limit ? `\n...and ${rows.length - limit} more record(s) in CSV export.` : '';
+
+    return `Mimikay Political Movement — Campaign Registrations Report\nTotal Records: ${rows.length}\n\nBy State:\n${topStates || '- None'}\n\nRecent Entries:\n${entries || 'No entries matched.'}${moreLine}`;
+  };
+
+  const handleCopySupabaseShareText = async () => {
+    const text = buildSupabaseShareText(false);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedShareSummary(true);
+      setTimeout(() => setCopiedShareSummary(false), 2500);
+      showBanner('Supabase submission report copied to clipboard.');
+    } catch {
+      showBanner('Unable to copy automatically — please use Export CSV or WhatsApp Share.');
+    }
+  };
+
+  const handleNativeShareSupabase = async () => {
+    const text = buildSupabaseShareText(true);
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'MPM Campaign Registrations Report',
+          text,
+        });
+        return;
+      } catch {
+        // User cancelled or share unavailable in iframe — fallback to copy
+      }
+    }
+    await handleCopySupabaseShareText();
   };
 
   // --- Auth Handlers ---
@@ -810,6 +986,30 @@ export const AdminPage: React.FC<Props> = ({
           >
             <Bell className="w-4 h-4 inline mr-1.5" />
             General Pop-ups ({campaigns.length})
+          </button>
+
+          <button
+            onClick={() => setActiveTab('supabase')}
+            className={`py-3 px-4 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activeTab === 'supabase'
+                ? 'border-[#008037] text-[#008037]'
+                : 'border-transparent text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <Database className="w-4 h-4 inline mr-1.5" />
+            Supabase Submissions ({campaignMembers.length})
+          </button>
+
+          <button
+            onClick={() => setActiveTab('supabase')}
+            className={`py-3 px-4 text-xs sm:text-sm font-semibold border-b-2 whitespace-nowrap transition-colors ${
+              activeTab === 'supabase'
+                ? 'border-[#008037] text-[#008037]'
+                : 'border-transparent text-gray-500 hover:text-gray-800'
+            }`}
+          >
+            <Database className="w-4 h-4 inline mr-1.5" />
+            Supabase Submissions ({campaignMembers.length})
           </button>
 
           <button
@@ -2140,6 +2340,568 @@ export const AdminPage: React.FC<Props> = ({
             </div>
           </div>
         )}
+        {/* ================= TAB: SUPABASE SUBMISSIONS READER, SHARE & EXPORT ================= */}
+        {activeTab === 'supabase' && (
+          <div className="space-y-6">
+            <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs space-y-5">
+              {/* Top Header & Connection Status */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-gray-100 pb-5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+                      <Database className="w-5 h-5 text-[#008037]" />
+                      <span>Supabase Table: campaign_members</span>
+                    </h2>
+                    {supabaseConnected ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#008037]">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Live Connected</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>{supabaseSource === 'supabase_error' ? 'Schema Needed' : 'Preview / Local Mode'}</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-600 mt-1">
+                    {supabaseStatusMessage ||
+                      'Live registrations submitted through the /joinus campaign form stored in Supabase.'}
+                  </p>
+                </div>
+
+                {/* Primary Share & Export Action Toolbar */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => loadSupabaseRecords(true)}
+                    disabled={isLoadingSupabase}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSupabase ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingSupabase ? 'Reading...' : 'Refresh'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => exportCsvRows(filteredSupabaseMembers, 'mpm-supabase-submissions')}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#008037] hover:bg-[#0a5d2c] text-white text-xs font-bold rounded-xl shadow-xs disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV ({filteredSupabaseMembers.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportSupabaseJson}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-gray-900 hover:bg-gray-800 text-white text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <FileJson className="w-3.5 h-3.5" />
+                    <span>Export JSON</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleNativeShareSupabase}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-[#008037] border border-emerald-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Share</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopySupabaseShareText}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    {copiedShareSummary ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#008037]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Summary</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={`https://wa.me/?text=${encodeURIComponent(buildSupabaseShareText(true))}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#25D366]/15 hover:bg-[#25D366]/25 text-[#075E54] border border-[#25D366]/30 text-xs font-semibold rounded-xl ${
+                      filteredSupabaseMembers.length === 0 ? 'pointer-events-none opacity-50' : ''
+                    }`}
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>WhatsApp</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                    title="Print or Save as PDF"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Search & Filter Bar */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                <div className="md:col-span-6 relative">
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={supabaseSearch}
+                    onChange={(e) => setSupabaseSearch(e.target.value)}
+                    placeholder="Search name, phone, email, LGA, ward, or reference code..."
+                    className="w-full pl-10 pr-4 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <select
+                    value={supabaseStateFilter}
+                    onChange={(e) => setSupabaseStateFilter(e.target.value)}
+                    className="w-full px-3.5 py-2 text-xs font-medium bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  >
+                    <option value="ALL">All Voting States ({availableStates.length})</option>
+                    {availableStates.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="md:col-span-3">
+                  <select
+                    value={supabaseReasonFilter}
+                    onChange={(e) => setSupabaseReasonFilter(e.target.value)}
+                    className="w-full px-3.5 py-2 text-xs font-medium bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  >
+                    <option value="ALL">All Join Reasons</option>
+                    <option value="Vote">Vote</option>
+                    <option value="Volunteer">Volunteer</option>
+                    <option value="Support">Support</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* KPI Summary Row */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Total in Table</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {campaignMembers.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Filtered Results</span>
+                  <div className="text-2xl font-bold text-[#008037] tabular-nums mt-1">
+                    {filteredSupabaseMembers.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">States Represented</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {availableStates.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">With Voter&apos;s Card</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {campaignMembers.filter((m) => (m.hasVotersCard || '').toLowerCase().startsWith('yes')).length}
+                  </div>
+                </div>
+              </div>
+
+              {/* Data Table Reading public.campaign_members */}
+              {filteredSupabaseMembers.length === 0 ? (
+                <div className="p-10 text-center bg-gray-50 rounded-xl border border-gray-100 text-sm text-gray-500">
+                  {campaignMembers.length === 0
+                    ? 'No rows returned yet. Submit an entry on /joinus or check your Supabase configuration.'
+                    : 'No submissions match your search or filter criteria.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-gray-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 border-b border-gray-200 text-gray-600 uppercase tracking-wider">
+                      <tr>
+                        <th className="py-3 px-4 font-semibold">Submitted</th>
+                        <th className="py-3 px-4 font-semibold">Full Name &amp; Ref</th>
+                        <th className="py-3 px-4 font-semibold">Phone / Email</th>
+                        <th className="py-3 px-4 font-semibold">DOB / Gender</th>
+                        <th className="py-3 px-4 font-semibold">Voting Location</th>
+                        <th className="py-3 px-4 font-semibold">Voter&apos;s Card</th>
+                        <th className="py-3 px-4 font-semibold">Joining Reason</th>
+                        <th className="py-3 px-4 font-semibold text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {filteredSupabaseMembers.map((m) => (
+                        <tr key={m.id} className="hover:bg-gray-50/70 align-top">
+                          <td className="py-3 px-4 text-gray-600 whitespace-nowrap tabular-nums">
+                            {m.createdAt ? new Date(m.createdAt).toLocaleDateString() : '—'}
+                            <div className="text-[11px] text-gray-400">
+                              {m.createdAt ? new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-gray-900">
+                              {m.firstName} {m.middleName ? `${m.middleName} ` : ''}
+                              {m.lastName}
+                            </div>
+                            <div className="text-[11px] font-mono text-gray-500">{m.referralCode}</div>
+                          </td>
+                          <td className="py-3 px-4 tabular-nums">
+                            <div className="text-gray-900 font-medium">{m.phone}</div>
+                            {m.email && <div className="text-gray-500">{m.email}</div>}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="text-gray-900 tabular-nums">{m.dateOfBirth}</div>
+                            <div className="text-gray-500">{m.gender}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="text-gray-900 font-medium">
+                              {m.votingState} · {m.votingLga}
+                            </div>
+                            <div className="text-gray-500">
+                              {[
+                                m.ward,
+                                m.pollingUnit,
+                                m.countryOfResidence === 'Other' && m.otherCountry
+                                  ? `Residing: ${m.otherCountry}`
+                                  : m.countryOfResidence !== 'Nigeria'
+                                  ? m.countryOfResidence
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || '—'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-gray-700">
+                            {m.hasVotersCard || 'Not specified'}
+                          </td>
+                          <td className="py-3 px-4 text-gray-800 font-medium">
+                            {(m.whyJoining || []).join(', ')}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirmAction({
+                                  type: 'delete-member',
+                                  memberId: m.id,
+                                  title: 'Delete Supabase Record?',
+                                  description: `Remove ${m.firstName} ${m.lastName} (${m.phone}) from the campaign registry? This action cannot be undone.`,
+                                })
+                              }
+                              className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
+                              title="Delete registration"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ================= TAB: SUPABASE SUBMISSIONS READER, SHARE & EXPORT ================= */}
+        {activeTab === 'supabase' && (
+          <div className="space-y-6">
+            <div className="bg-white rounded-2xl border border-gray-200 p-6 shadow-xs space-y-5">
+              {/* Top Header & Connection Status */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-gray-100 pb-5">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <h2 className="text-xl font-bold text-gray-900 flex items-center gap-2">
+                      <Database className="w-5 h-5 text-[#008037]" />
+                      <span>Supabase Table: campaign_members</span>
+                    </h2>
+                    {supabaseConnected ? (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-emerald-100 text-[#008037]">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Live Connected</span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                        <AlertCircle className="w-3.5 h-3.5" />
+                        <span>{supabaseSource === 'supabase_error' ? 'Schema Needed' : 'Preview / Local Mode'}</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-gray-600 mt-1">
+                    {supabaseStatusMessage ||
+                      'Live registrations submitted through the /joinus campaign form stored in Supabase.'}
+                  </p>
+                </div>
+
+                {/* Primary Share & Export Action Toolbar */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => loadSupabaseRecords(true)}
+                    disabled={isLoadingSupabase}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSupabase ? 'animate-spin' : ''}`} />
+                    <span>{isLoadingSupabase ? 'Reading...' : 'Refresh'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => exportCsvRows(filteredSupabaseMembers, 'mpm-supabase-submissions')}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#008037] hover:bg-[#0a5d2c] text-white text-xs font-bold rounded-xl shadow-xs disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV ({filteredSupabaseMembers.length})</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleExportSupabaseJson}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-gray-900 hover:bg-gray-800 text-white text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <FileJson className="w-3.5 h-3.5" />
+                    <span>Export JSON</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleNativeShareSupabase}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 hover:bg-emerald-100 text-[#008037] border border-emerald-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>Share</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopySupabaseShareText}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                  >
+                    {copiedShareSummary ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#008037]" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Summary</span>
+                      </>
+                    )}
+                  </button>
+
+                  <a
+                    href={`https://wa.me/?text=${encodeURIComponent(buildSupabaseShareText(true))}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#25D366]/15 hover:bg-[#25D366]/25 text-[#075E54] border border-[#25D366]/30 text-xs font-semibold rounded-xl ${
+                      filteredSupabaseMembers.length === 0 ? 'pointer-events-none opacity-50' : ''
+                    }`}
+                  >
+                    <MessageCircle className="w-3.5 h-3.5" />
+                    <span>WhatsApp</span>
+                  </a>
+
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    disabled={filteredSupabaseMembers.length === 0}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-gray-50 text-gray-700 border border-gray-200 text-xs font-semibold rounded-xl disabled:opacity-50"
+                    title="Print or Save as PDF"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    <span>Print</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Search & Filter Bar */}
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+                <div className="md:col-span-6 relative">
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={supabaseSearch}
+                    onChange={(e) => setSupabaseSearch(e.target.value)}
+                    placeholder="Search name, phone, email, LGA, ward, or reference code..."
+                    className="w-full pl-10 pr-4 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  />
+                </div>
+                <div className="md:col-span-3">
+                  <select
+                    value={supabaseStateFilter}
+                    onChange={(e) => setSupabaseStateFilter(e.target.value)}
+                    className="w-full px-3.5 py-2 text-xs font-medium bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  >
+                    <option value="ALL">All Voting States ({availableStates.length})</option>
+                    {availableStates.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="md:col-span-3">
+                  <select
+                    value={supabaseReasonFilter}
+                    onChange={(e) => setSupabaseReasonFilter(e.target.value)}
+                    className="w-full px-3.5 py-2 text-xs font-medium bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#008037]"
+                  >
+                    <option value="ALL">All Join Reasons</option>
+                    <option value="Vote">Vote</option>
+                    <option value="Volunteer">Volunteer</option>
+                    <option value="Support">Support</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* KPI Summary Row */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Total in Table</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {campaignMembers.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">Filtered Results</span>
+                  <div className="text-2xl font-bold text-[#008037] tabular-nums mt-1">
+                    {filteredSupabaseMembers.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">States Represented</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {availableStates.length}
+                  </div>
+                </div>
+                <div className="p-4 rounded-xl bg-gray-50 border border-gray-100">
+                  <span className="text-xs text-gray-500 font-medium">With Voter&apos;s Card</span>
+                  <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
+                    {campaignMembers.filter((m) => (m.hasVotersCard || '').toLowerCase().startsWith('yes')).length}
+                  </div>
+                </div>
+              </div>
+
+              {/* Data Table Reading public.campaign_members */}
+              {filteredSupabaseMembers.length === 0 ? (
+                <div className="p-10 text-center bg-gray-50 rounded-xl border border-gray-100 text-sm text-gray-500">
+                  {campaignMembers.length === 0
+                    ? 'No rows returned yet. Submit an entry on /joinus or check your Supabase configuration.'
+                    : 'No submissions match your search or filter criteria.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-gray-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 border-b border-gray-200 text-gray-600 uppercase tracking-wider">
+                      <tr>
+                        <th className="py-3 px-4 font-semibold">Submitted</th>
+                        <th className="py-3 px-4 font-semibold">Full Name &amp; Ref</th>
+                        <th className="py-3 px-4 font-semibold">Phone / Email</th>
+                        <th className="py-3 px-4 font-semibold">DOB / Gender</th>
+                        <th className="py-3 px-4 font-semibold">Voting Location</th>
+                        <th className="py-3 px-4 font-semibold">Voter&apos;s Card</th>
+                        <th className="py-3 px-4 font-semibold">Joining Reason</th>
+                        <th className="py-3 px-4 font-semibold text-right">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-100">
+                      {filteredSupabaseMembers.map((m) => (
+                        <tr key={m.id} className="hover:bg-gray-50/70 align-top">
+                          <td className="py-3 px-4 text-gray-600 whitespace-nowrap tabular-nums">
+                            {m.createdAt ? new Date(m.createdAt).toLocaleDateString() : '—'}
+                            <div className="text-[11px] text-gray-400">
+                              {m.createdAt ? new Date(m.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-gray-900">
+                              {m.firstName} {m.middleName ? `${m.middleName} ` : ''}
+                              {m.lastName}
+                            </div>
+                            <div className="text-[11px] font-mono text-gray-500">{m.referralCode}</div>
+                          </td>
+                          <td className="py-3 px-4 tabular-nums">
+                            <div className="text-gray-900 font-medium">{m.phone}</div>
+                            {m.email && <div className="text-gray-500">{m.email}</div>}
+                          </td>
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="text-gray-900 tabular-nums">{m.dateOfBirth}</div>
+                            <div className="text-gray-500">{m.gender}</div>
+                          </td>
+                          <td className="py-3 px-4">
+                            <div className="text-gray-900 font-medium">
+                              {m.votingState} · {m.votingLga}
+                            </div>
+                            <div className="text-gray-500">
+                              {[
+                                m.ward,
+                                m.pollingUnit,
+                                m.countryOfResidence === 'Other' && m.otherCountry
+                                  ? `Residing: ${m.otherCountry}`
+                                  : m.countryOfResidence !== 'Nigeria'
+                                  ? m.countryOfResidence
+                                  : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' · ') || '—'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-4 text-gray-700">
+                            {m.hasVotersCard || 'Not specified'}
+                          </td>
+                          <td className="py-3 px-4 text-gray-800 font-medium">
+                            {(m.whyJoining || []).join(', ')}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirmAction({
+                                  type: 'delete-member',
+                                  memberId: m.id,
+                                  title: 'Delete Supabase Record?',
+                                  description: `Remove ${m.firstName} ${m.lastName} (${m.phone}) from the campaign registry? This action cannot be undone.`,
+                                })
+                              }
+                              className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
+                              title="Delete registration"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* ================= TAB: JOIN US REGISTRATIONS & GOOGLE SHEETS SYNC ================= */}
         {activeTab === 'members' && (
           <div className="space-y-6">

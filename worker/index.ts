@@ -19,6 +19,67 @@ export interface Env {
   ADMIN_PASSPHRASE?: string;
   ENVIRONMENT?: string;
   GOOGLE_SHEETS_WEBHOOK_URL?: string;
+  SUPABASE_URL?: string;
+  SUPABASE_SERVICE_ROLE_KEY?: string;
+}
+
+interface SupabaseConfig {
+  baseUrl: string;
+  serviceRoleKey: string;
+}
+
+const SAFE_ID_RE = /^[a-zA-Z0-9_-]{3,80}$/;
+const SAFE_CODE_RE = /^[A-Z0-9-]{3,32}$/;
+
+function getSupabaseConfig(env: Env): SupabaseConfig | null {
+  const rawUrl = String(env.SUPABASE_URL || '').trim();
+  const serviceRoleKey = String(env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!rawUrl || !serviceRoleKey) return null;
+
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    const isSupabaseHost =
+      (host.endsWith('.supabase.co') || host.endsWith('.supabase.in')) &&
+      host.length > '.supabase.co'.length;
+    if (!isSupabaseHost) return null;
+    return { baseUrl: parsed.origin, serviceRoleKey };
+  } catch {
+    return null;
+  }
+}
+
+async function supabaseFetch(
+  config: SupabaseConfig,
+  pathWithQuery: string,
+  init: RequestInit = {}
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  headers.set('apikey', config.serviceRoleKey);
+  headers.set('Authorization', `Bearer ${config.serviceRoleKey}`);
+  headers.set('Accept', 'application/json');
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return fetch(`${config.baseUrl}${pathWithQuery}`, {
+    ...init,
+    headers,
+  });
+}
+
+function parseWhyJoining(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String) : ['Vote'];
+    } catch {
+      return ['Vote'];
+    }
+  }
+  return ['Vote'];
 }
 
 // Fallback seed constants so worker never crashes with 500
@@ -407,6 +468,19 @@ export default {
       });
     };
 
+    const requestOrigin = request.headers.get('Origin');
+    const authJsonResponse = (data: any, status = 200) => {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-store',
+      };
+      if (requestOrigin && requestOrigin === url.origin) {
+        headers['Access-Control-Allow-Origin'] = requestOrigin;
+        headers['Vary'] = 'Origin';
+      }
+      return new Response(JSON.stringify(data), { status, headers });
+    };
+
     // If D1 database is attached, trigger non-blocking auto-schema bootstrap
     if (env.DB && !schemaEnsured) {
       await ensureDatabaseSchema(env.DB);
@@ -750,6 +824,8 @@ export default {
       );
     }
 
+    const supabase = getSupabaseConfig(env);
+
     // 14. POST /api/joinus - Register new supporter & issue OTP
     if (pathname === '/api/joinus' && request.method === 'POST') {
       try {
@@ -846,6 +922,48 @@ export default {
           }
         }
 
+        // Persist to Supabase if configured
+        if (supabase) {
+          const sbRes = await supabaseFetch(supabase, '/rest/v1/campaign_members', {
+            method: 'POST',
+            headers: { Prefer: 'return=minimal' },
+            body: JSON.stringify({
+              id,
+              first_name: firstName,
+              middle_name: middleName,
+              last_name: lastName,
+              email,
+              phone,
+              date_of_birth: dateOfBirth,
+              gender,
+              country_of_residence: countryOfResidence,
+              other_country: otherCountry,
+              voting_state: votingState,
+              voting_lga: votingLga,
+              ward,
+              polling_unit: pollingUnit,
+              has_voters_card: hasVotersCard,
+              why_joining: whyJoiningArr,
+              accepted_terms: true,
+              referral_code: referralCode,
+              referred_by: referredBy,
+              verified: false,
+              otp_code: otpCode,
+              sheet_synced: Boolean(sheetSynced),
+              sheet_synced_at: sheetSyncedAt,
+              created_at: createdAt,
+            }),
+          });
+          if (!sbRes.ok) {
+            console.error('Supabase insert error status:', sbRes.status);
+            return jsonResponse(
+              { error: 'Unable to save registration to Supabase. Please verify the campaign_members table and credentials.' },
+              502
+            );
+          }
+        }
+
+        // Persist to Cloudflare D1 if bound
         if (env.DB) {
           if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
           await env.DB.prepare(
@@ -887,6 +1005,7 @@ export default {
 
         return jsonResponse({
           success: true,
+          storage: supabase ? 'supabase' : env.DB ? 'd1' : 'local',
           member: {
             id,
             firstName,
@@ -921,34 +1040,76 @@ export default {
 
     // 15. POST /api/joinus/verify-otp
     if (pathname === '/api/joinus/verify-otp' && request.method === 'POST') {
-      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      if (!supabase && !env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
       try {
-        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
         const body = (await request.json()) as any;
         const memberId = String(body.memberId || '').trim();
         const otpCode = String(body.otpCode || '').trim();
-        if (!memberId || !otpCode) {
-          return jsonResponse({ error: 'Member ID and OTP code are required.' }, 400);
+        if (!memberId || !otpCode || !SAFE_ID_RE.test(memberId)) {
+          return jsonResponse({ error: 'Valid Member ID and OTP code are required.' }, 400);
         }
 
-        const row = await env.DB.prepare('SELECT * FROM campaign_members WHERE id = ?')
-          .bind(memberId)
-          .first<any>();
+        let row: any = null;
+        let networkRows: any[] = [];
+
+        if (supabase) {
+          const findRes = await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?id=eq.${encodeURIComponent(memberId)}&limit=1`
+          );
+          if (!findRes.ok) return jsonResponse({ error: 'Database query failed.' }, 502);
+          const foundList = (await findRes.json()) as any[];
+          row = foundList?.[0] || null;
+
+          if (row) {
+            if (String(row.otp_code) !== otpCode) {
+              return jsonResponse({ error: 'Invalid OTP code. Please check the 6-digit code and try again.' }, 400);
+            }
+            await supabaseFetch(
+              supabase,
+              `/rest/v1/campaign_members?id=eq.${encodeURIComponent(memberId)}`,
+              {
+                method: 'PATCH',
+                headers: { Prefer: 'return=minimal' },
+                body: JSON.stringify({ verified: true }),
+              }
+            );
+            if (row.referral_code && SAFE_CODE_RE.test(String(row.referral_code))) {
+              const netRes = await supabaseFetch(
+                supabase,
+                `/rest/v1/campaign_members?select=id,first_name,last_name,voting_lga,ward,why_joining,verified,created_at&referred_by=eq.${encodeURIComponent(row.referral_code)}&order=created_at.desc`
+              );
+              if (netRes.ok) {
+                networkRows = (await netRes.json()) as any[];
+              }
+            }
+          }
+        }
+
+        if (!row && env.DB) {
+          if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+          row = await env.DB.prepare('SELECT * FROM campaign_members WHERE id = ?')
+            .bind(memberId)
+            .first<any>();
+
+          if (!row) return jsonResponse({ error: 'Member record not found.' }, 404);
+          if (String(row.otp_code) !== otpCode) {
+            return jsonResponse({ error: 'Invalid OTP code. Please check the 6-digit code and try again.' }, 400);
+          }
+
+          await env.DB.prepare('UPDATE campaign_members SET verified = 1 WHERE id = ?')
+            .bind(memberId)
+            .run();
+
+          const d1Net = await env.DB.prepare(
+            'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
+          )
+            .bind(row.referral_code)
+            .all<any>();
+          networkRows = d1Net.results || [];
+        }
 
         if (!row) return jsonResponse({ error: 'Member record not found.' }, 404);
-        if (String(row.otp_code) !== otpCode) {
-          return jsonResponse({ error: 'Invalid OTP code. Please check the 6-digit code and try again.' }, 400);
-        }
-
-        await env.DB.prepare('UPDATE campaign_members SET verified = 1 WHERE id = ?')
-          .bind(memberId)
-          .run();
-
-        const { results: networkRows } = await env.DB.prepare(
-          'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
-        )
-          .bind(row.referral_code)
-          .all<any>();
 
         return jsonResponse({
           success: true,
@@ -968,7 +1129,7 @@ export default {
             ward: row.ward || '',
             pollingUnit: row.polling_unit || '',
             hasVotersCard: row.has_voters_card || '',
-            whyJoining: JSON.parse(row.why_joining || '["Vote"]'),
+            whyJoining: parseWhyJoining(row.why_joining),
             acceptedTerms: Boolean(row.accepted_terms),
             referralCode: row.referral_code,
             referredBy: row.referred_by || '',
@@ -983,55 +1144,96 @@ export default {
             displayName: `${n.first_name} ${String(n.last_name || '').slice(0, 1)}.`,
             votingLga: n.voting_lga,
             ward: n.ward || '',
-            whyJoining: JSON.parse(n.why_joining || '["Support"]'),
+            whyJoining: parseWhyJoining(n.why_joining),
             verified: Boolean(n.verified),
             createdAt: n.created_at,
           })),
         });
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return jsonResponse({ error: err.message || 'Verification failed' }, 500);
       }
     }
 
     // 16. POST /api/joinus/resend-otp
     if (pathname === '/api/joinus/resend-otp' && request.method === 'POST') {
-      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      if (!supabase && !env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
       try {
         const body = (await request.json()) as any;
         const memberId = String(body.memberId || '').trim();
-        if (!memberId) return jsonResponse({ error: 'Member ID is required.' }, 400);
+        if (!memberId || !SAFE_ID_RE.test(memberId)) {
+          return jsonResponse({ error: 'Valid Member ID is required.' }, 400);
+        }
 
         const randBytes = new Uint32Array(1);
         crypto.getRandomValues(randBytes);
         const otpCode = String(100000 + (randBytes[0] % 900000));
 
-        await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
-          .bind(otpCode, memberId)
-          .run();
+        if (supabase) {
+          await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?id=eq.${encodeURIComponent(memberId)}`,
+            {
+              method: 'PATCH',
+              headers: { Prefer: 'return=minimal' },
+              body: JSON.stringify({ otp_code: otpCode }),
+            }
+          );
+        }
+
+        if (env.DB) {
+          await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
+            .bind(otpCode, memberId)
+            .run();
+        }
 
         return jsonResponse({ success: true, otpPreview: otpCode });
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return jsonResponse({ error: err.message || 'Failed to resend OTP' }, 500);
       }
     }
 
     // 17. POST /api/joinus/login (Find returning supporter by phone/email & request OTP)
     if (pathname === '/api/joinus/login' && request.method === 'POST') {
-      if (!env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
+      if (!supabase && !env.DB) return jsonResponse({ error: 'Database unavailable' }, 503);
       try {
-        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
         const body = (await request.json()) as any;
-        const identifier = String(body.identifier || '').trim();
+        const identifier = String(body.identifier || '').trim().slice(0, 160);
         if (!identifier) return jsonResponse({ error: 'Please enter your registered phone number or email.' }, 400);
 
         const cleanedDigits = identifier.replace(/^\+?234/, '').replace(/^0+/, '').replace(/\D/g, '');
         const normalizedPhone = cleanedDigits ? `+234${cleanedDigits}` : '';
 
-        const row = await env.DB.prepare(
-          'SELECT * FROM campaign_members WHERE LOWER(email) = LOWER(?) OR phone = ? OR phone = ? ORDER BY created_at DESC LIMIT 1'
-        )
-          .bind(identifier, identifier, normalizedPhone)
-          .first<any>();
+        let row: any = null;
+        if (supabase) {
+          if (identifier.includes('@')) {
+            const emailRes = await supabaseFetch(
+              supabase,
+              `/rest/v1/campaign_members?email=ilike.${encodeURIComponent(identifier)}&order=created_at.desc&limit=1`
+            );
+            if (emailRes.ok) {
+              const rows = (await emailRes.json()) as any[];
+              row = rows?.[0] || null;
+            }
+          } else if (normalizedPhone) {
+            const phoneRes = await supabaseFetch(
+              supabase,
+              `/rest/v1/campaign_members?phone=eq.${encodeURIComponent(normalizedPhone)}&order=created_at.desc&limit=1`
+            );
+            if (phoneRes.ok) {
+              const rows = (await phoneRes.json()) as any[];
+              row = rows?.[0] || null;
+            }
+          }
+        }
+
+        if (!row && env.DB) {
+          if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+          row = await env.DB.prepare(
+            'SELECT * FROM campaign_members WHERE LOWER(email) = LOWER(?) OR phone = ? OR phone = ? ORDER BY created_at DESC LIMIT 1'
+          )
+            .bind(identifier, identifier, normalizedPhone)
+            .first<any>();
+        }
 
         if (!row) {
           return jsonResponse({ error: 'No registration found with that phone number or email.' }, 404);
@@ -1040,9 +1242,23 @@ export default {
         const randBytes = new Uint32Array(1);
         crypto.getRandomValues(randBytes);
         const otpCode = String(100000 + (randBytes[0] % 900000));
-        await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
-          .bind(otpCode, row.id)
-          .run();
+
+        if (supabase && SAFE_ID_RE.test(String(row.id))) {
+          await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?id=eq.${encodeURIComponent(String(row.id))}`,
+            {
+              method: 'PATCH',
+              headers: { Prefer: 'return=minimal' },
+              body: JSON.stringify({ otp_code: otpCode }),
+            }
+          );
+        }
+        if (env.DB) {
+          await env.DB.prepare('UPDATE campaign_members SET otp_code = ? WHERE id = ?')
+            .bind(otpCode, row.id)
+            .run();
+        }
 
         return jsonResponse({
           success: true,
@@ -1053,21 +1269,34 @@ export default {
           otpPreview: otpCode,
         });
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return jsonResponse({ error: err.message || 'Lookup failed' }, 500);
       }
     }
 
     // 18. GET /api/joinus/network?code=... (Anonymized public network breakdown for a member's referral link)
     if (pathname === '/api/joinus/network' && request.method === 'GET') {
-      if (!env.DB) return jsonResponse({ network: [] }, 200);
+      if (!supabase && !env.DB) return jsonResponse({ network: [] }, 200);
       try {
-        const code = url.searchParams.get('code') || '';
-        if (!code) return jsonResponse({ network: [] }, 200);
-        const { results } = await env.DB.prepare(
-          'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
-        )
-          .bind(code.trim().toUpperCase())
-          .all<any>();
+        const code = (url.searchParams.get('code') || '').trim().toUpperCase();
+        if (!code || !SAFE_CODE_RE.test(code)) return jsonResponse({ network: [] }, 200);
+
+        let results: any[] = [];
+        if (supabase) {
+          const netRes = await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?select=id,first_name,last_name,voting_lga,ward,why_joining,verified,created_at&referred_by=eq.${encodeURIComponent(code)}&order=created_at.desc`
+          );
+          if (netRes.ok) {
+            results = (await netRes.json()) as any[];
+          }
+        } else if (env.DB) {
+          const d1Res = await env.DB.prepare(
+            'SELECT id, first_name, last_name, voting_lga, ward, why_joining, verified, created_at FROM campaign_members WHERE referred_by = ? ORDER BY created_at DESC'
+          )
+            .bind(code)
+            .all<any>();
+          results = d1Res.results || [];
+        }
 
         return jsonResponse({
           network: (results || []).map((n: any) => ({
@@ -1076,66 +1305,225 @@ export default {
             displayName: `${n.first_name} ${String(n.last_name || '').slice(0, 1)}.`,
             votingLga: n.voting_lga,
             ward: n.ward || '',
-            whyJoining: JSON.parse(n.why_joining || '["Support"]'),
+            whyJoining: parseWhyJoining(n.why_joining),
             verified: Boolean(n.verified),
             createdAt: n.created_at,
           })),
         });
-      } catch (err: any) {
+      } catch {
         return jsonResponse({ network: [] }, 200);
       }
     }
 
-    // 19. GET /api/joinus/members (Admin-authenticated listing for Google Sheets sync)
+    // 19. GET /api/joinus/members (Admin-authenticated listing for Admin & Google Sheets sync)
     if (pathname === '/api/joinus/members' && request.method === 'GET') {
       if (!isAuthorized(request, env)) {
-        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+        return authJsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
       }
-      if (!env.DB) return jsonResponse([], 200);
+      if (!supabase && !env.DB) return authJsonResponse([], 200);
       try {
-        if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
-        const { results } = await env.DB.prepare(
-          'SELECT * FROM campaign_members ORDER BY created_at DESC'
-        ).all<any>();
-        return jsonResponse(results || [], 200);
+        const publicCols =
+          'id,first_name,middle_name,last_name,email,phone,date_of_birth,gender,country_of_residence,other_country,voting_state,voting_lga,ward,polling_unit,has_voters_card,why_joining,accepted_terms,referral_code,referred_by,verified,sheet_synced,sheet_synced_at,created_at';
+
+        if (supabase) {
+          const res = await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?select=${publicCols}&order=created_at.desc`
+          );
+          if (!res.ok) {
+            console.error('Supabase members fetch failed:', res.status);
+            return authJsonResponse({ error: 'Unable to fetch members from Supabase.' }, 502);
+          }
+          const rows = (await res.json()) as any[];
+          return authJsonResponse(rows || [], 200);
+        }
+
+        if (env.DB) {
+          if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+          const { results } = await env.DB.prepare(
+            'SELECT id, first_name, middle_name, last_name, email, phone, date_of_birth, gender, country_of_residence, other_country, voting_state, voting_lga, ward, polling_unit, has_voters_card, why_joining, accepted_terms, referral_code, referred_by, verified, sheet_synced, sheet_synced_at, created_at FROM campaign_members ORDER BY created_at DESC'
+          ).all<any>();
+          return authJsonResponse(results || [], 200);
+        }
+        return authJsonResponse([], 200);
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return authJsonResponse({ error: err.message || 'Failed to load members' }, 500);
+      }
+    }
+
+    // 19b. GET /api/admin/supabase-members (Dedicated Admin reader directly from Supabase table)
+    if (pathname === '/api/admin/supabase-members' && request.method === 'GET') {
+      if (!isAuthorized(request, env)) {
+        return authJsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+      }
+      const mapRow = (r: any) => ({
+        id: r.id,
+        firstName: r.first_name,
+        middleName: r.middle_name || '',
+        lastName: r.last_name,
+        email: r.email || '',
+        phone: r.phone,
+        dateOfBirth: r.date_of_birth,
+        gender: r.gender,
+        countryOfResidence: r.country_of_residence === 'Other' ? 'Other' : 'Nigeria',
+        otherCountry: r.other_country || '',
+        votingState: r.voting_state,
+        votingLga: r.voting_lga,
+        ward: r.ward || '',
+        pollingUnit: r.polling_unit || '',
+        hasVotersCard: r.has_voters_card || '',
+        whyJoining: parseWhyJoining(r.why_joining),
+        acceptedTerms: Boolean(r.accepted_terms),
+        referralCode: r.referral_code,
+        referredBy: r.referred_by || '',
+        verified: Boolean(r.verified),
+        sheetSynced: Boolean(r.sheet_synced),
+        sheetSyncedAt: r.sheet_synced_at || '',
+        createdAt: r.created_at,
+      });
+
+      if (!supabase) {
+        let fallbackRows: any[] = [];
+        if (env.DB) {
+          try {
+            if (!schemaEnsured) await ensureDatabaseSchema(env.DB);
+            const { results } = await env.DB.prepare(
+              'SELECT id, first_name, middle_name, last_name, email, phone, date_of_birth, gender, country_of_residence, other_country, voting_state, voting_lga, ward, polling_unit, has_voters_card, why_joining, accepted_terms, referral_code, referred_by, verified, sheet_synced, sheet_synced_at, created_at FROM campaign_members ORDER BY created_at DESC'
+            ).all<any>();
+            fallbackRows = (results || []).map(mapRow);
+          } catch {
+            fallbackRows = [];
+          }
+        }
+        return authJsonResponse(
+          {
+            connected: false,
+            source: env.DB ? 'd1' : 'unconfigured',
+            message:
+              'Supabase server credentials (SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY) are not configured yet.',
+            members: fallbackRows,
+          },
+          200
+        );
+      }
+
+      try {
+        const publicCols =
+          'id,first_name,middle_name,last_name,email,phone,date_of_birth,gender,country_of_residence,other_country,voting_state,voting_lga,ward,polling_unit,has_voters_card,why_joining,accepted_terms,referral_code,referred_by,verified,sheet_synced,sheet_synced_at,created_at';
+        const sbRes = await supabaseFetch(
+          supabase,
+          `/rest/v1/campaign_members?select=${publicCols}&order=created_at.desc`
+        );
+        if (!sbRes.ok) {
+          console.error('Supabase admin read error status:', sbRes.status);
+          return authJsonResponse(
+            {
+              connected: false,
+              source: 'supabase_error',
+              message:
+                'Connected to Supabase URL, but could not query public.campaign_members. Verify you ran the SQL schema in Supabase SQL Editor.',
+              members: [],
+            },
+            200
+          );
+        }
+        const rows = (await sbRes.json()) as any[];
+        const mapped = (rows || []).map(mapRow);
+        return authJsonResponse(
+          {
+            connected: true,
+            source: 'supabase',
+            message: `Live connection active: ${mapped.length} record(s) loaded from Supabase table campaign_members.`,
+            members: mapped,
+          },
+          200
+        );
+      } catch {
+        return authJsonResponse(
+          {
+            connected: false,
+            source: 'supabase_error',
+            message: 'Unable to reach Supabase right now. Check SUPABASE_URL and network access.',
+            members: [],
+          },
+          200
+        );
       }
     }
 
     // 20. POST /api/joinus/mark-synced (Admin-authenticated Google Sheet sync marker)
     if (pathname === '/api/joinus/mark-synced' && request.method === 'POST') {
       if (!isAuthorized(request, env)) {
-        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+        return authJsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
       }
-      if (!env.DB) return jsonResponse({ error: 'D1 database not bound' }, 503);
+      if (!supabase && !env.DB) return authJsonResponse({ error: 'Database unavailable' }, 503);
       try {
         const body = (await request.json()) as any;
-        const ids: string[] = Array.isArray(body.ids) ? body.ids.map(String) : [];
+        const ids: string[] = Array.isArray(body.ids)
+          ? body.ids.map(String).filter((id: string) => SAFE_ID_RE.test(id))
+          : [];
         const syncedAt = new Date().toISOString();
-        for (const id of ids) {
-          await env.DB.prepare('UPDATE campaign_members SET sheet_synced = 1, sheet_synced_at = ? WHERE id = ?')
-            .bind(syncedAt, id)
-            .run();
+
+        if (supabase && ids.length > 0) {
+          const inFilter = ids.map((id) => encodeURIComponent(id)).join(',');
+          const patchRes = await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?id=in.(${inFilter})`,
+            {
+              method: 'PATCH',
+              headers: { Prefer: 'return=minimal' },
+              body: JSON.stringify({ sheet_synced: true, sheet_synced_at: syncedAt }),
+            }
+          );
+          if (!patchRes.ok) {
+            return authJsonResponse({ error: 'Failed to mark records synced in Supabase.' }, 502);
+          }
         }
-        return jsonResponse({ success: true, syncedCount: ids.length });
+
+        if (env.DB) {
+          for (const id of ids) {
+            await env.DB.prepare('UPDATE campaign_members SET sheet_synced = 1, sheet_synced_at = ? WHERE id = ?')
+              .bind(syncedAt, id)
+              .run();
+          }
+        }
+
+        return authJsonResponse({ success: true, syncedCount: ids.length });
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return authJsonResponse({ error: err.message || 'Mark synced failed' }, 500);
       }
     }
 
     // 21. DELETE /api/joinus/members/:id (Admin-authenticated)
     if (pathname.startsWith('/api/joinus/members/') && request.method === 'DELETE') {
       if (!isAuthorized(request, env)) {
-        return jsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
+        return authJsonResponse({ error: 'Unauthorized: Admin authentication required.' }, 401);
       }
-      if (!env.DB) return jsonResponse({ error: 'D1 database not bound' }, 503);
-      const id = pathname.replace('/api/joinus/members/', '');
+      if (!supabase && !env.DB) return authJsonResponse({ error: 'Database unavailable' }, 503);
+      const id = pathname.replace('/api/joinus/members/', '').trim();
+      if (!SAFE_ID_RE.test(id)) {
+        return authJsonResponse({ error: 'Invalid member ID.' }, 400);
+      }
       try {
-        await env.DB.prepare('DELETE FROM campaign_members WHERE id = ?').bind(id).run();
-        return jsonResponse({ success: true, deleted: id });
+        if (supabase) {
+          const delRes = await supabaseFetch(
+            supabase,
+            `/rest/v1/campaign_members?id=eq.${encodeURIComponent(id)}`,
+            {
+              method: 'DELETE',
+              headers: { Prefer: 'return=minimal' },
+            }
+          );
+          if (!delRes.ok) {
+            return authJsonResponse({ error: 'Failed to delete record from Supabase.' }, 502);
+          }
+        }
+        if (env.DB) {
+          await env.DB.prepare('DELETE FROM campaign_members WHERE id = ?').bind(id).run();
+        }
+        return authJsonResponse({ success: true, deleted: id });
       } catch (err: any) {
-        return jsonResponse({ error: err.message }, 500);
+        return authJsonResponse({ error: err.message || 'Delete failed' }, 500);
       }
     }
 

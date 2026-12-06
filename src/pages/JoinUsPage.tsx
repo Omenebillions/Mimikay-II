@@ -27,6 +27,7 @@ import {
 } from '../data/nigeriaLocations';
 import { getSheetsAccessToken } from '../services/firebase';
 import { appendMemberToSheet } from '../services/googleSheets';
+import { APC_LOGO_DATA_URL } from '../data/apcLogo';
 
 interface Props {
   settings: SiteSettings;
@@ -35,9 +36,6 @@ interface Props {
 
 const SHERIFF_BANNER_URL =
   'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgHhqDs4VLHx1ACulFLyqpEJB6krpRbvDxHHnMyk7VPLcSIhUA9CaugzehXJe7NfTRTNWe_bhnOM7L0gG14PerP_OhZW4AK4pq2Qcz7LrylYgeP57zJ91cCTm6P-oLpg_DG2NvaUWIAKzw5SlY_R3YfIdDOBt027O5rNtswaKDiW48bu0_AMP2eMCeztNQ/s800/Sherrif-Oborevwori.jpeg';
-
-const MPM_LOGO_URL =
-  'https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEhivdhR9gjy9BVc6y-NrHzQB-XuqVn1dqv7sghel61dDno5v4YxEwmggJhMIG1Hz-K2q9OulfsEhMqhBFkaAvVQWJbIl8586nJylYuITE9Pbxtcmyd8biJpZIx_3XBwhmxJ5qBDjl71_zXMTLlhrGmzq6PZdfv5hxpyhujtREGkncOdOh2blBgAh1YgtG4/s1080/White%20And%20Green%20Merry%20Christmas%20Instagram%20Post.png';
 
 function formatDobInput(value: string): string {
   const digits = value.replace(/\D/g, '').slice(0, 8);
@@ -271,10 +269,9 @@ export const JoinUsPage: React.FC<Props> = ({ settings, onNavigate }) => {
             <div className="lg:col-span-7 space-y-5">
               <div className="flex items-center gap-4">
                 <img
-                  src={MPM_LOGO_URL}
-                  alt="Mimikay Political Movement Logo"
-                  referrerPolicy="no-referrer"
-                  className="w-16 h-16 rounded-full bg-white p-1 object-contain shadow-md border border-white/25 flex-shrink-0"
+                  src={APC_LOGO_DATA_URL}
+                  alt="All Progressives Congress (APC) Logo"
+                  className="w-16 h-16 rounded-xl bg-white p-1.5 object-contain shadow-md border border-white/25 flex-shrink-0"
                 />
                 <div>
                   <p className="text-xs font-semibold uppercase tracking-widest text-emerald-300">
